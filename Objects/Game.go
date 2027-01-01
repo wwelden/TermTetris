@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -23,7 +24,9 @@ type Game struct {
 	fallEvery  int
 	tickCount  int
 	prevTermSt *term.State
-	termWidth  int // columns, 0 if unknown
+	termWidth  int  // columns, 0 if unknown
+	termHeight int  // rows, 0 if unknown
+	onLastRow  bool // the last frame left the cursor on the window's last row
 }
 
 const (
@@ -54,6 +57,13 @@ const (
 	// between these at once. Terminals without it ignore them.
 	syncBegin = "\033[?2026h"
 	syncEnd   = "\033[?2026l"
+
+	// The window can shrink before the game hears about it. With these, a frame
+	// that no longer fits is cut off at the edges instead of scrolling: nothing
+	// wraps, and the cursor stops at the last row where a newline would scroll.
+	wrapOff  = "\033[?7l"
+	wrapOn   = "\033[?7h"
+	nextLine = "\r\033[B"
 )
 
 func (g *Game) FillBoard(width, height int) {
@@ -97,26 +107,125 @@ func (g *Game) symbolFor(cell byte) string {
 
 func (g *Game) Render() {
 	// Read every frame, so a resize is picked up by the next one.
-	g.termWidth, _, _ = term.GetSize(int(os.Stdout.Fd()))
+	g.termWidth, g.termHeight, _ = term.GetSize(int(os.Stdout.Fd()))
 	g.renderFrame()
 	_, _ = os.Stdout.WriteString(syncBegin + g.DrawBuffer.String() + syncEnd)
 }
 
-// endLine erases what is left of a line after its text, which is width columns
-// wide, and moves to the next line. Text that ends exactly at the right margin
-// leaves nothing to erase, and the cursor can still be on its last character,
-// which ESC[K would erase.
-func (g *Game) endLine(width int) {
+func (g *Game) sizeKnown() bool {
+	return g.termWidth > 0 && g.termHeight > 0
+}
+
+// minSize is the smallest window that shows the whole game: the board, whose
+// symbols are two columns wide, under a one-line header.
+func (g *Game) minSize() (width, height int) {
+	return 2 * g.GameBoard.Width, g.GameBoard.Height + 1
+}
+
+// paused reports whether the window is too small to show the game. Pieces do
+// not move while it is. A window of unknown size never pauses the game.
+func (g *Game) paused() bool {
+	width, height := g.minSize()
+	return g.sizeKnown() && (g.termWidth < width || g.termHeight < height)
+}
+
+// eraseRest erases what is left of a line after its text, which is width
+// columns wide. Text that ends exactly at the right margin leaves nothing to
+// erase, and the cursor can still be on its last character, which ESC[K would
+// erase.
+func (g *Game) eraseRest(width int) {
 	if g.termWidth <= 0 || width%g.termWidth != 0 {
 		g.DrawBuffer.WriteString("\033[K")
 	}
-	g.DrawBuffer.WriteString("\r\n")
+}
+
+// endLine erases the rest of a line and moves to the next one.
+func (g *Game) endLine(width int) {
+	g.eraseRest(width)
+	if g.sizeKnown() {
+		g.DrawBuffer.WriteString(nextLine)
+	} else {
+		g.DrawBuffer.WriteString("\r\n")
+	}
+}
+
+// endFrame ends the last line of a frame of the given number of rows and
+// erases anything a resize or a wrapped header left below it. A frame as tall
+// as the window has nothing below it, so the cursor stays on its last line.
+func (g *Game) endFrame(width, rows int) {
+	g.onLastRow = g.sizeKnown() && rows >= g.termHeight
+	if g.onLastRow {
+		g.eraseRest(width)
+	} else {
+		g.endLine(width)
+		g.DrawBuffer.WriteString("\033[J")
+	}
+	if g.sizeKnown() {
+		g.DrawBuffer.WriteString(wrapOn)
+	}
+}
+
+// header returns the longest header that fits the window on one line.
+func (g *Game) header() string {
+	const title, keys = "TermTetris  —  ", "   (a/d move, s soft-drop, w rotate, q quit)"
+	score := fmt.Sprintf("Score: %d", g.Score)
+	for _, h := range []string{title + score + keys, score + keys} {
+		if !g.sizeKnown() || utf8.RuneCountInString(h) <= g.termWidth {
+			return h
+		}
+	}
+	return score
+}
+
+// renderTooSmall draws the message shown while the game is paused, cut off
+// where the window ends.
+func (g *Game) renderTooSmall() {
+	width, height := g.minSize()
+	lines := wrapText(fmt.Sprintf("Window too small: need %dx%d, have %dx%d. Paused, q quits.",
+		width, height, g.termWidth, g.termHeight), g.termWidth)
+	lines = lines[:min(len(lines), g.termHeight)]
+	last := len(lines) - 1
+	for _, line := range lines[:last] {
+		g.DrawBuffer.WriteString(line)
+		g.endLine(len(line))
+	}
+	g.DrawBuffer.WriteString(lines[last])
+	g.endFrame(len(lines[last]), len(lines))
+}
+
+// wrapText splits ASCII text into lines of at most width characters, between
+// words where it can.
+func wrapText(text string, width int) []string {
+	var lines []string
+	line := ""
+	for _, word := range strings.Fields(text) {
+		if line != "" {
+			if len(line)+1+len(word) <= width {
+				line += " " + word
+				continue
+			}
+			lines = append(lines, line)
+		}
+		for len(word) > width {
+			lines = append(lines, word[:width])
+			word = word[width:]
+		}
+		line = word
+	}
+	return append(lines, line)
 }
 
 func (g *Game) renderFrame() {
 	g.DrawBuffer.Reset()
 	g.DrawBuffer.WriteString("\033[H")
-	header := fmt.Sprintf("TermTetris  —  Score: %d   (a/d move, s soft-drop, w rotate, q quit)", g.Score)
+	if g.sizeKnown() {
+		g.DrawBuffer.WriteString(wrapOff)
+	}
+	if g.paused() {
+		g.renderTooSmall()
+		return
+	}
+	header := g.header()
 	g.DrawBuffer.WriteString(header)
 	g.endLine(utf8.RuneCountInString(header))
 
@@ -138,10 +247,13 @@ func (g *Game) renderFrame() {
 				g.DrawBuffer.WriteString(g.symbolFor(cell))
 			}
 		}
-		g.endLine(2 * len(row)) // every symbol is two columns wide
+		width := 2 * len(row) // every symbol is two columns wide
+		if y < len(g.GameBoard.Brd)-1 {
+			g.endLine(width)
+		} else {
+			g.endFrame(width, y+2) // the board and the header
+		}
 	}
-	// Erase anything a resize or a wrapped header left below the board.
-	g.DrawBuffer.WriteString("\033[J")
 }
 
 func (g *Game) Start() {
@@ -170,6 +282,9 @@ func (g *Game) Start() {
 	g.loop()
 
 	g.Render()
+	if g.onLastRow {
+		fmt.Print("\r\n") // keep what follows off the frame's last line
+	}
 	if g.gameOver {
 		fmt.Printf("\r\nGame Over!  Final score: %d\r\n", g.Score)
 	}
@@ -240,7 +355,7 @@ func (g *Game) applyKey(k byte) {
 }
 
 func (g *Game) tryMove(dx, dy int) bool {
-	if g.ActivePiece == nil {
+	if g.ActivePiece == nil || g.paused() {
 		return false
 	}
 	newPos := Position{X: g.ActivePiece.Position.X + dx, Y: g.ActivePiece.Position.Y + dy}
@@ -258,7 +373,7 @@ func (g *Game) softDrop() {
 }
 
 func (g *Game) tryRotate() {
-	if g.ActivePiece == nil {
+	if g.ActivePiece == nil || g.paused() {
 		return
 	}
 	rotated := g.ActivePiece.Shape().Rotate()
@@ -347,7 +462,7 @@ func (g *Game) spawnNext() {
 }
 
 func (g *Game) gravityStep() {
-	if g.ActivePiece == nil {
+	if g.ActivePiece == nil || g.paused() {
 		return
 	}
 	if g.tryMove(0, 1) {

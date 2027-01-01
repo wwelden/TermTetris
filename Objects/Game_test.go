@@ -218,7 +218,9 @@ type screen struct {
 	cells    [][]string
 	row, col int
 	wrap     bool // the last column was just filled; the next character wraps
+	noWrap   bool // automatic wrapping is off
 	erased   int  // visible characters erased so far
+	scrolled int  // rows scrolled off the top so far
 }
 
 func newScreen(width, height int, fill string) *screen {
@@ -241,13 +243,26 @@ func (s *screen) erase(row, from int) {
 	}
 }
 
+// newRow moves to the start of the next row and scrolls if there is none.
+func (s *screen) newRow() {
+	s.row, s.col, s.wrap = s.row+1, 0, false
+	if s.row == len(s.cells) {
+		s.cells = append(s.cells[1:], slices.Repeat([]string{" "}, s.width))
+		s.row--
+		s.scrolled++
+	}
+}
+
 func (s *screen) put(r rune) {
 	w := 1
 	if r >= 0x2B1B { // the board's square symbols
 		w = 2
 	}
+	if w > s.width || s.noWrap && s.col+w > s.width {
+		return // no room for it
+	}
 	if s.wrap || s.col+w > s.width {
-		s.row, s.col, s.wrap = s.row+1, 0, false
+		s.newRow()
 	}
 	s.cells[s.row][s.col] = string(r)
 	if w == 2 {
@@ -255,7 +270,7 @@ func (s *screen) put(r rune) {
 	}
 	s.col += w
 	if s.col == s.width {
-		s.col, s.wrap = s.width-1, true
+		s.col, s.wrap = s.width-1, !s.noWrap
 	}
 }
 
@@ -274,7 +289,14 @@ func (s *screen) write(t *testing.T, out string) {
 			}
 			out = rest
 		} else if rest, ok := strings.CutPrefix(out, "\r\n"); ok {
-			s.row, s.col, s.wrap, out = s.row+1, 0, false, rest
+			s.newRow()
+			out = rest
+		} else if rest, ok := strings.CutPrefix(out, "\r\033[B"); ok {
+			s.row, s.col, s.wrap, out = min(s.row+1, len(s.cells)-1), 0, false, rest
+		} else if rest, ok := strings.CutPrefix(out, "\033[?7l"); ok {
+			s.noWrap, out = true, rest
+		} else if rest, ok := strings.CutPrefix(out, "\033[?7h"); ok {
+			s.noWrap, out = false, rest
 		} else if out[0] < ' ' {
 			t.Fatalf("screen does not model %q", out[:min(len(out), 8)])
 		} else {
