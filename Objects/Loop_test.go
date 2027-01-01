@@ -115,11 +115,12 @@ func TestQuitWhileOutputIsStalled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stdoutW.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
-	if _, err := stdoutW.Write(make([]byte, 1<<20)); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("could not fill stdout: %v", err)
+	// This write is too big for the pipe. It never finishes, and the game's
+	// writes wait behind it. Once a byte arrives, it has started.
+	go stdoutW.Write(make([]byte, 1<<20))
+	if _, err := stdoutR.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
 	}
-	stdoutW.SetWriteDeadline(time.Time{})
 
 	oldIn, oldOut := os.Stdin, os.Stdout
 	os.Stdin, os.Stdout = stdinR, stdoutW
@@ -129,10 +130,16 @@ func TestQuitWhileOutputIsStalled(t *testing.T) {
 		newTestGame(12, 22).Start()
 	}()
 	stdinW.WriteString(strings.Repeat("a", 20) + "q")
-	// More than the pipe and the key queue hold, so the game has to read it.
-	stdinW.SetWriteDeadline(time.Now().Add(exitTimeout))
-	if _, err := stdinW.Write(make([]byte, 1<<17)); err != nil {
-		t.Errorf("input after q was left unread: %v", err)
+	inputRead := make(chan struct{})
+	go func() {
+		defer close(inputRead)
+		// More than the pipe and the key queue hold, so the game has to read it.
+		stdinW.Write(make([]byte, 1<<17))
+	}()
+	select {
+	case <-inputRead:
+	case <-time.After(exitTimeout):
+		t.Error("input after q was left unread")
 	}
 	select {
 	case <-done:
@@ -257,6 +264,9 @@ func TestSpecialKeysDoNothing(t *testing.T) {
 		"keypad 3, application mode":  "\x1bOs",
 		"F1 on the Linux console":     "\x1b[[A",
 		"F12 in PuTTY's VT100 mode":   "\x1bO[",
+		"F14 in Contour":              "\x1b[O2Q",
+		"F16 in Contour":              "\x1b[O2S",
+		"focus lost":                  "\x1b[O",
 		"F5":                          "\x1b[15~",
 		"Alt+q":                       "\x1bq",
 		"Alt+a":                       "\x1ba",
@@ -286,10 +296,10 @@ func TestKeysWorkRightAfterEscapeSequence(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newTestGame(12, 22)
 		place(g, single, 5, 5)
-		if ran := play(g, keyboard(t, "\x1b[1;5Da\x1bOqa\x1b[3$a\x1bO[d\x1b[[Ad\x1b[3\x03"), io.Discard); ran > 10*tickDuration {
+		if ran := play(g, keyboard(t, "\x1b[1;5Da\x1bOqa\x1b[3$a\x1bO[d\x1b[[Ad\x1b[O2Q\x1b[O2S\x1b[Oa\x1b[3\x03"), io.Discard); ran > 10*tickDuration {
 			t.Errorf("Ctrl-C inside a sequence did not quit: game ran for %v", ran)
 		}
-		if want := (Position{4, 5}); g.ActivePiece.Position != want {
+		if want := (Position{3, 5}); g.ActivePiece.Position != want {
 			t.Errorf("piece is at %v, want %v", g.ActivePiece.Position, want)
 		}
 	})

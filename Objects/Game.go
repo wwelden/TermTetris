@@ -406,24 +406,31 @@ type escapeFilter struct {
 }
 
 const (
-	plainKeys  = iota
-	afterEsc   // ESC, which a single byte or a sequence follows
-	inSequence // ESC [, up to the letter that ends it
-	afterEscO  // ESC O, likewise
+	plainKeys     = iota
+	afterEsc      // ESC, which a single byte or a sequence follows
+	inSequence    // ESC [, up to the letter that ends it
+	afterEscO     // ESC O, likewise
+	afterBracketO // ESC [ O, which is complete (focus lost) unless a digit follows, as in Contour's F14
 )
 
 func (f *escapeFilter) isKey(b byte, now time.Time) bool {
 	// The bytes of a sequence arrive together, give or take network delays.
 	// After a longer gap, the ESC was the Esc key itself (or ESC [ was Alt+[)
 	// and this is a new key press.
-	timeout := escTimeout
-	if f.state == inSequence || f.state == afterEscO {
-		timeout = sequenceTimeout
+	timeout := sequenceTimeout
+	if f.state == afterEsc {
+		timeout = escTimeout
 	}
 	if now.Sub(f.lastByte) > timeout {
 		f.state = plainKeys
 	}
 	f.lastByte = now
+	if f.state == afterBracketO {
+		f.state = plainKeys
+		if b >= '0' && b <= '9' {
+			f.state = inSequence
+		}
+	}
 
 	switch {
 	case b == 0x1b:
@@ -436,6 +443,8 @@ func (f *escapeFilter) isKey(b byte, now time.Time) bool {
 		return true
 	case f.state == afterEsc && b == 'O':
 		f.state = afterEscO
+	case f.state == inSequence && b == 'O':
+		f.state = afterBracketO
 	case f.state != afterEscO && b == '[': // can come twice: F1 on the Linux console is ESC [ [ A
 		f.state = inSequence
 	case f.state != afterEsc && b < '@' && b != '$': // parameters such as 1;5; rxvt ends some keys with $
