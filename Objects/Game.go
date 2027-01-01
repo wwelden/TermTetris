@@ -169,7 +169,7 @@ func (g *Game) endFrame(width, rows int) {
 func (g *Game) header() string {
 	const title, keys = "TermTetris  —  ", "   (a/d move, s soft-drop, w rotate, q quit)"
 	score := fmt.Sprintf("Score: %d", g.Score)
-	for _, h := range []string{title + score + keys, score + keys} {
+	for _, h := range []string{title + score + keys, score + keys, score + "   (a/d/s/w, q quit)"} {
 		if !g.sizeKnown() || utf8.RuneCountInString(h) <= g.termWidth {
 			return h
 		}
