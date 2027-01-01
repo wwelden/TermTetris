@@ -124,7 +124,7 @@ func TestSlowOutputDoesNotSlowGravity(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newTestGame(12, 22)
 		place(g, single, 5, 0)
-		// A frame takes about 140 ms at 115200 baud.
+		// A frame takes about 140 ms at 57600 baud.
 		play(g, keyboard(t, 10*fallInterval+tickDuration/2, "q"), slowTerminal(140*time.Millisecond))
 		if got := g.ActivePiece.Position.Y; got != 10 {
 			t.Errorf("piece fell %d rows in 10 intervals", got)
@@ -157,7 +157,7 @@ func TestUnchangedFramesAreNotRedrawn(t *testing.T) {
 }
 
 // A screen that something else disturbed is redrawn even if nothing moves.
-func TestUnchangedFrameIsRedrawnEventually(t *testing.T) {
+func TestUnchangedFrameIsRedrawnWhenNeeded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newTestGame(12, 22)
 		g.Render()
@@ -170,6 +170,11 @@ func TestUnchangedFrameIsRedrawnEventually(t *testing.T) {
 		g.Render()
 		if len(g.frames) != 1 || <-g.frames != first {
 			t.Error("unchanged frame was not redrawn later")
+		}
+		g.termHeight = 24 // stdout has no size here, so this looks like a resize
+		g.Render()
+		if len(g.frames) != 1 {
+			t.Error("frame was not redrawn after a resize")
 		}
 	})
 }

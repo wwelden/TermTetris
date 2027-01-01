@@ -123,14 +123,16 @@ func (g *Game) symbolFor(cell byte) string {
 // Render hands the current frame to writeOutput and never waits for the
 // terminal. A frame that is still unwritten is replaced. Unchanged frames are
 // skipped, since output that a slow terminal can't keep up with delays what the
-// player sees, but one is still drawn now and then in case something else
-// disturbed the screen.
+// player sees. One is still drawn after a resize, which can garble the screen,
+// and now and then in case something else did.
 func (g *Game) Render() {
 	// Read every frame, so a resize is picked up by the next one.
-	g.termWidth, g.termHeight, _ = term.GetSize(int(os.Stdout.Fd()))
+	width, height, _ := term.GetSize(int(os.Stdout.Fd()))
+	resized := width != g.termWidth || height != g.termHeight
+	g.termWidth, g.termHeight = width, height
 	g.renderFrame()
 	frame := syncBegin + g.DrawBuffer.String() + syncEnd
-	if frame == g.lastFrame && time.Since(g.lastRender) < fallInterval {
+	if frame == g.lastFrame && !resized && time.Since(g.lastRender) < fallInterval {
 		return
 	}
 	g.lastFrame, g.lastRender = frame, time.Now()
@@ -336,7 +338,7 @@ func (g *Game) Start() {
 		close(g.frames)
 		select {
 		case <-written:
-		case <-time.After(exitTimeout): // the terminal is not taking output
+		case <-time.After(exitTimeout): // output is stalled, so the cursor can't be shown
 		}
 	}()
 
