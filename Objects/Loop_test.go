@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -30,7 +31,8 @@ func play(g *Game, in io.Reader, out io.Writer) time.Duration {
 }
 
 // keyboard returns input that stays open after the last key. Each key string is
-// sent in one write, and a time.Duration waits before the next one.
+// sent in one write, a time.Duration waits before the next one, a function is
+// called, and an error such as io.EOF ends the input.
 func keyboard(t *testing.T, steps ...any) io.Reader {
 	r, w := io.Pipe()
 	t.Cleanup(func() { r.Close() })
@@ -41,6 +43,10 @@ func keyboard(t *testing.T, steps ...any) io.Reader {
 				io.WriteString(w, step)
 			case time.Duration:
 				time.Sleep(step)
+			case func():
+				step()
+			case error:
+				w.CloseWithError(step)
 			}
 		}
 	}()
@@ -333,5 +339,38 @@ func TestOutputEndsWithLastFrameAndScore(t *testing.T) {
 		"\r\nGame Over!  Final score: 300\r\n\033[?25h"
 	if out.String() != want {
 		t.Errorf("wrote %q, want %q", out.String(), want)
+	}
+}
+
+// Whatever follows the last frame starts below the board, even if the board
+// reaches the last row of the window.
+func TestExitOutputLandsBelowTheBoard(t *testing.T) {
+	const score = "Game Over!  Final score: 0"
+	for _, tt := range []struct {
+		width, height int
+		gameOver      bool
+		want          []string // the screen's last lines, from the floor down
+	}{
+		{24, 23, false, []string{"$"}},
+		{24, 23, true, []string{"", "Game Over!  Final score:", " 0", "$"}},
+		{80, 23, true, []string{"", score, "$"}},
+		{80, 24, false, []string{"$"}},
+		{80, 24, true, []string{"", score, "$"}},
+	} {
+		g := sizedGame(0, tt.width, tt.height)
+		g.gameOver = tt.gameOver
+		g.renderFrame()
+		g.frames <- g.DrawBuffer.String()
+		close(g.frames)
+		var out strings.Builder
+		g.writeOutput(&out, make(chan struct{}))
+
+		s := newScreen(tt.width, tt.height, " ")
+		s.write(t, strings.NewReplacer("\033[2J", "", "\033[?25l", "", "\033[?25h", "").Replace(out.String())+"$ ")
+		want := append([]string{strings.Repeat(WallCellSymbol, 12)}, tt.want...)
+		if lines := s.lines(); !slices.Equal(lines[len(lines)-len(want):], want) {
+			t.Errorf("%dx%d, game over %v: screen shows\n%s\nwant it to end with\n%s", tt.width, tt.height, tt.gameOver,
+				strings.Join(lines, "\n"), strings.Join(want, "\n"))
+		}
 	}
 }
