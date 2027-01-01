@@ -77,6 +77,7 @@ func TestBurstOfInputKeepsEveryKey(t *testing.T) {
 // Issue #12: q must work while the terminal is not taking output. This runs the
 // real Start with stdout already full, so the first write blocks.
 func TestQuitWhileOutputIsStalled(t *testing.T) {
+	t.Parallel() // only alongside tests that leave os.Stdin and os.Stdout alone
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -139,12 +140,12 @@ func TestGravityFollowsTheClock(t *testing.T) {
 	g.lastFall = now
 	place(g, single, 5, 0)
 	for range 100 {
-		now = now.Add(tickDuration * 5 / 2)
+		now = now.Add(90 * time.Millisecond)
 		g.applyGravity(now)
 	}
-	// 100 frames of 40 ms are 4 s, or 8.3 intervals.
-	if got := g.ActivePiece.Position.Y; got != 8 {
-		t.Errorf("piece fell %d rows in 4s, want 8", got)
+	// 100 frames of 90 ms are 9 s, or 18.75 intervals.
+	if got := g.ActivePiece.Position.Y; got != 18 {
+		t.Errorf("piece fell %d rows in 9s, want 18", got)
 	}
 
 	place(g, single, 5, 0)
@@ -154,14 +155,15 @@ func TestGravityFollowsTheClock(t *testing.T) {
 		g.applyGravity(now)
 		now = now.Add(tickDuration)
 	}
-	if got := g.ActivePiece.Position.Y; got != 2 {
-		t.Errorf("piece fell %d rows after a long pause, want 2", got)
+	if got := g.ActivePiece.Position.Y; got != 1 {
+		t.Errorf("piece fell %d rows right after a long pause, want 1", got)
 	}
 }
 
 // Issue #15: bytes inside an escape sequence are not key presses, and the key
 // after the sequence still works.
 func TestSpecialKeysDoNothing(t *testing.T) {
+	const pause = sequenceTimeout + tickDuration
 	for name, seq := range map[string]string{
 		"Left":                        "\x1b[D",
 		"Left, application mode":      "\x1bOD",
@@ -180,17 +182,18 @@ func TestSpecialKeysDoNothing(t *testing.T) {
 		"text that is not in ASCII":   "é漢ñ",
 		"Esc pressed on its own":      "\x1b",
 		"Alt+[, which looks like CSI": "\x1b[",
+		"rxvt Shift+Delete":           "\x1b[3$",
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				g := newTestGame(12, 22)
 				place(g, single, 5, 5)
-				ran := play(g, keyboard(t, seq, 2*escTimeout, "d", "q"), io.Discard)
-				if want := (Position{6, 5}); g.ActivePiece.Position != want {
-					t.Errorf("piece is at %v, want %v", g.ActivePiece.Position, want)
+				ran := play(g, keyboard(t, seq, pause, "d", "q"), io.Discard)
+				if ran < pause || ran > pause+10*tickDuration {
+					t.Fatalf("game ran for %v, want it to end with q after %v", ran, pause)
 				}
-				if ran < 2*escTimeout || ran > 3*escTimeout {
-					t.Errorf("game ran for %v, want it to end with q after %v", ran, 2*escTimeout)
+				if want := (Position{6, 5 + int(pause/fallInterval)}); g.ActivePiece.Position != want {
+					t.Errorf("piece is at %v, want %v", g.ActivePiece.Position, want)
 				}
 			})
 		})
@@ -201,11 +204,28 @@ func TestKeysWorkRightAfterEscapeSequence(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newTestGame(12, 22)
 		place(g, single, 5, 5)
-		if ran := play(g, keyboard(t, "\x1b[1;5Da\x1bOqa\x1b[3\x03"), io.Discard); ran > 10*tickDuration {
+		if ran := play(g, keyboard(t, "\x1b[1;5Da\x1bOqa\x1b[3$a\x1b[3\x03"), io.Discard); ran > 10*tickDuration {
 			t.Errorf("Ctrl-C inside a sequence did not quit: game ran for %v", ran)
 		}
-		if want := (Position{3, 5}); g.ActivePiece.Position != want {
+		if want := (Position{2, 5}); g.ActivePiece.Position != want {
 			t.Errorf("piece is at %v, want %v", g.ActivePiece.Position, want)
+		}
+	})
+}
+
+// A slow connection can deliver a sequence in pieces, while q soon after the
+// Esc key must still quit.
+func TestEscapeSequenceTiming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newTestGame(12, 22)
+		place(g, single, 5, 5)
+		const gap = 3 * escTimeout
+		ran := play(g, keyboard(t, "\x1b", escTimeout/2, "[", gap, "1;5", gap, "D", "\x1b", 2*escTimeout, "q"), io.Discard)
+		if want := 2*gap + 5*escTimeout/2; g.gameOver || ran < want || ran > want+2*tickDuration {
+			t.Fatalf("game ran for %v, want it to end with q after %v", ran, want)
+		}
+		if got := g.ActivePiece.Position.X; got != 5 {
+			t.Errorf("Ctrl+Left in pieces moved the piece to column %d", got)
 		}
 	})
 }

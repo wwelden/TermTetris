@@ -37,6 +37,7 @@ func TestGameRunsWithoutInputAndQuitsOnKey(t *testing.T) {
 		newTestGame(12, 22).Start()
 		os.Exit(0)
 	}
+	t.Parallel()
 
 	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
 	cmd.Env = append(os.Environ(), "TERMTETRIS_TEST_CHILD=1")

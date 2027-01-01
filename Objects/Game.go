@@ -54,9 +54,14 @@ const (
 	tickDuration = 16 * time.Millisecond
 	fallInterval = 480 * time.Millisecond // time per gravity step
 
-	keyQueueSize = 4096                  // as much unread input as a terminal holds
-	escTimeout   = 50 * time.Millisecond // longest gap inside one escape sequence
-	exitTimeout  = time.Second           // how long quitting waits for stalled output
+	keyQueueSize = 4096 // as much unread input as a terminal holds
+
+	escTimeout      = 100 * time.Millisecond // longest wait after ESC for the rest of a sequence
+	sequenceTimeout = time.Second            // longest wait after ESC [ or ESC O
+
+	// How long quitting waits for the terminal to take the last output. Two
+	// frames fit in this at 9600 baud.
+	exitTimeout = 2 * time.Second
 
 	// Synchronized output (DEC mode 2026): the terminal shows everything
 	// between these at once. Terminals without it ignore them.
@@ -393,9 +398,14 @@ const (
 )
 
 func (f *escapeFilter) isKey(b byte, now time.Time) bool {
-	// The bytes of a sequence arrive together. After a gap, the ESC was the
-	// Esc key itself and this is a new key press.
-	if now.Sub(f.lastByte) > escTimeout {
+	// The bytes of a sequence arrive together, give or take network delays.
+	// After a longer gap, the ESC was the Esc key itself (or ESC [ was Alt+[)
+	// and this is a new key press.
+	timeout := escTimeout
+	if f.state == inSequence {
+		timeout = sequenceTimeout
+	}
+	if now.Sub(f.lastByte) > timeout {
 		f.state = plainKeys
 	}
 	f.lastByte = now
@@ -411,7 +421,7 @@ func (f *escapeFilter) isKey(b byte, now time.Time) bool {
 		return true
 	case b == '[', // can come twice: F1 on the Linux console is ESC [ [ A
 		f.state == afterEsc && b == 'O',
-		f.state == inSequence && b < '@': // parameters such as 1;5
+		f.state == inSequence && b < '@' && b != '$': // parameters such as 1;5; rxvt ends some keys with $
 		f.state = inSequence
 	default:
 		f.state = plainKeys
@@ -562,14 +572,14 @@ func (g *Game) spawnNext() {
 }
 
 // applyGravity moves the piece down when a step is due at now. The next step
-// counts from when this one was due, so delays don't add up, but a long pause
-// leaves at most one extra step to catch up on.
+// counts from when this one was due, so delays don't add up. Whole intervals
+// missed in a long pause are skipped.
 func (g *Game) applyGravity(now time.Time) {
 	late := now.Sub(g.lastFall) - fallInterval
 	if late < 0 {
 		return
 	}
-	g.lastFall = now.Add(-min(late, fallInterval))
+	g.lastFall = now.Add(-(late % fallInterval))
 	g.gravityStep()
 }
 
