@@ -37,6 +37,7 @@ func TestGameRunsWithoutInputAndQuitsOnKey(t *testing.T) {
 		newTestGame(12, 22).Start()
 		os.Exit(0)
 	}
+	t.Parallel()
 
 	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
 	cmd.Env = append(os.Environ(), "TERMTETRIS_TEST_CHILD=1")
@@ -55,8 +56,8 @@ func TestGameRunsWithoutInputAndQuitsOnKey(t *testing.T) {
 	timedOut := time.AfterFunc(10*time.Second, func() { cmd.Process.Kill() })
 	defer timedOut.Stop()
 
-	// Gravity moves the piece every fallInterval frames, so this covers one fall.
-	const silentFrames = fallInterval + 10
+	// Without input only gravity changes the frame, so this covers two falls.
+	const silentFrames = 2
 	frames := 0
 	var first, current string
 	sc := bufio.NewScanner(stdout)
@@ -98,6 +99,9 @@ func TestKeysControlActivePiece(t *testing.T) {
 		{"d", Position{6, 3}},
 		{"s", Position{5, 4}},
 		{"aas", Position{3, 4}},
+		{"A", Position{4, 3}}, // Caps Lock, issue #14
+		{"D", Position{6, 3}},
+		{"S", Position{5, 4}},
 		{"x", Position{5, 3}},
 		{"", Position{5, 3}},
 	} {
@@ -112,13 +116,22 @@ func TestKeysControlActivePiece(t *testing.T) {
 			t.Errorf("keys %q stopped the game", tc.keys)
 		}
 	}
-	for _, key := range []string{"q", "\x03"} {
+	for _, key := range []string{"q", "Q", "\x03"} {
 		g := newTestGame(12, 12)
 		g.isRunning = true
 		press(g, key)
 		if g.isRunning {
 			t.Errorf("key %q should stop the game", key)
 		}
+	}
+}
+
+func TestUppercaseRotateKey(t *testing.T) {
+	g := newTestGame(12, 12)
+	place(g, Shape9, 5, 3)
+	press(g, "W")
+	if want := Shape9.Rotate(); !reflect.DeepEqual(g.ActivePiece.Shape(), want) {
+		t.Errorf("shape = %v, want %v", g.ActivePiece.Shape(), want)
 	}
 }
 

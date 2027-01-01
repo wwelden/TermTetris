@@ -3,6 +3,7 @@ package Objects
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"strings"
@@ -21,8 +22,10 @@ type Game struct {
 	PressedKey  chan byte
 	Score       int
 
-	fallEvery  int
-	tickCount  int
+	lastFall   time.Time   // when the active piece last fell, or was due to
+	frames     chan string // the newest frame, until writeOutput takes it
+	lastFrame  string      // the last frame put in frames, and when
+	lastRender time.Time
 	prevTermSt *term.State
 	termWidth  int  // columns, 0 if unknown
 	termHeight int  // rows, 0 if unknown
@@ -51,7 +54,14 @@ const (
 	ActiveSymbol     = "🔳"
 
 	tickDuration = 16 * time.Millisecond
-	fallInterval = 30 // ticks per gravity step (~480ms)
+	fallInterval = 480 * time.Millisecond // time per gravity step
+
+	keyQueueSize = 4096 // as much unread input as a terminal holds
+
+	escTimeout      = 100 * time.Millisecond // longest wait after ESC for the rest of a sequence
+	sequenceTimeout = time.Second            // longest wait after ESC [ or ESC O
+
+	exitTimeout = 2 * time.Second // how long quitting waits for the terminal to take the last output
 
 	// Synchronized output (DEC mode 2026): the terminal shows everything
 	// between these at once. Terminals without it ignore them.
@@ -110,11 +120,45 @@ func (g *Game) symbolFor(cell byte) string {
 	}
 }
 
+// Render hands the current frame to writeOutput and never waits for the
+// terminal. A frame that is still unwritten is replaced. Unchanged frames are
+// skipped, since output that a slow terminal can't keep up with delays what the
+// player sees. One is still drawn after a resize, which can garble the screen,
+// and now and then in case something else did.
 func (g *Game) Render() {
 	// Read every frame, so a resize is picked up by the next one.
-	g.termWidth, g.termHeight, _ = term.GetSize(int(os.Stdout.Fd()))
+	width, height, _ := term.GetSize(int(os.Stdout.Fd()))
+	resized := width != g.termWidth || height != g.termHeight
+	g.termWidth, g.termHeight = width, height
 	g.renderFrame()
-	_, _ = os.Stdout.WriteString(syncBegin + g.DrawBuffer.String() + syncEnd)
+	frame := syncBegin + g.DrawBuffer.String() + syncEnd
+	if frame == g.lastFrame && !resized && time.Since(g.lastRender) < fallInterval {
+		return
+	}
+	g.lastFrame, g.lastRender = frame, time.Now()
+	select {
+	case <-g.frames:
+	default:
+	}
+	g.frames <- frame
+}
+
+// writeOutput does all the writing while the game runs, so a terminal that
+// stops taking output blocks only this goroutine. It ends after g.frames is
+// closed and the last frame is written.
+func (g *Game) writeOutput(out io.Writer, done chan<- struct{}) {
+	defer close(done)
+	fmt.Fprint(out, "\033[2J\033[H\033[?25l")
+	for frame := range g.frames {
+		fmt.Fprint(out, frame)
+	}
+	if g.onLastRow {
+		fmt.Fprint(out, "\r\n") // keep what follows off the frame's last line
+	}
+	if g.gameOver {
+		fmt.Fprintf(out, "\r\nGame Over!  Final score: %d\r\n", g.Score)
+	}
+	fmt.Fprint(out, "\033[?25h")
 }
 
 func (g *Game) sizeKnown() bool {
@@ -273,8 +317,8 @@ func (g *Game) renderFrame() {
 func (g *Game) Start() {
 	g.Score = 0
 	g.isRunning = true
-	g.fallEvery = fallInterval
-	g.PressedKey = make(chan byte, 16)
+	g.PressedKey = make(chan byte, keyQueueSize)
+	g.frames = make(chan string, 1)
 	if g.GameBoard.Width < 8 {
 		g.GameBoard.Width = 8
 	}
@@ -287,21 +331,27 @@ func (g *Game) Start() {
 		fmt.Fprintln(os.Stderr, "warning: could not enter raw mode:", err)
 	}
 	defer g.restoreTerminal()
-	defer fmt.Print("\033[?25h")
-	fmt.Print("\033[2J\033[H\033[?25l")
 
-	go g.readInput()
+	written := make(chan struct{})
+	go g.writeOutput(os.Stdout, written)
+	defer func() {
+		close(g.frames)
+		select {
+		case <-written:
+		case <-time.After(exitTimeout): // output is stalled, so the cursor can't be shown
+		}
+	}()
+
+	go g.readInput(os.Stdin)
 
 	g.spawnNext()
 	g.loop()
+	go func() { // keep taking input, or what is left unread goes to the shell
+		for range g.PressedKey {
+		}
+	}()
 
 	g.Render()
-	if g.onLastRow {
-		fmt.Print("\r\n") // keep what follows off the frame's last line
-	}
-	if g.gameOver {
-		fmt.Printf("\r\nGame Over!  Final score: %d\r\n", g.Score)
-	}
 }
 
 func (g *Game) Stop() {
@@ -328,25 +378,97 @@ func (g *Game) restoreTerminal() {
 	_ = term.Restore(int(os.Stdin.Fd()), g.prevTermSt)
 }
 
-func (g *Game) readInput() {
-	buf := make([]byte, 1)
+// readInput queues every key press, waiting if the queue is full, and closes
+// the queue when the input ends.
+func (g *Game) readInput(in io.Reader) {
+	defer close(g.PressedKey)
+	var esc escapeFilter
+	buf := make([]byte, 256)
 	for {
-		n, err := os.Stdin.Read(buf)
-		if err != nil || n == 0 {
-			return
+		n, err := in.Read(buf)
+		now := time.Now()
+		for _, b := range buf[:n] {
+			if esc.isKey(b, now) {
+				g.PressedKey <- b
+			}
 		}
-		select {
-		case g.PressedKey <- buf[0]:
-		default:
+		if err != nil {
+			return
 		}
 	}
 }
 
+// escapeFilter tells plain keys from the bytes of escape sequences, which
+// terminals send for special keys and for Alt with a key.
+type escapeFilter struct {
+	state    int
+	lastByte time.Time
+}
+
+const (
+	plainKeys     = iota
+	afterEsc      // ESC, which a single byte or a sequence follows
+	inSequence    // ESC [, up to the letter that ends it
+	afterEscO     // ESC O, likewise
+	afterBracketO // ESC [ O, which is complete (focus lost) unless a digit follows, as in Contour's F14
+)
+
+func (f *escapeFilter) isKey(b byte, now time.Time) bool {
+	// The bytes of a sequence arrive together, give or take network delays.
+	// After a longer gap, the ESC was the Esc key itself (or ESC [ was Alt+[)
+	// and this is a new key press.
+	timeout := sequenceTimeout
+	if f.state == afterEsc {
+		timeout = escTimeout
+	}
+	if now.Sub(f.lastByte) > timeout {
+		f.state = plainKeys
+	}
+	f.lastByte = now
+	if f.state == afterBracketO {
+		f.state = plainKeys
+		if b >= '0' && b <= '9' {
+			f.state = inSequence
+		}
+	}
+
+	switch {
+	case b == 0x1b:
+		f.state = afterEsc
+		return false
+	case f.state == plainKeys:
+		return true
+	case b < ' ': // Ctrl-C and the like are never part of a sequence
+		f.state = plainKeys
+		return true
+	case f.state == afterEsc && b == 'O':
+		f.state = afterEscO
+	case f.state == inSequence && b == 'O':
+		f.state = afterBracketO
+	case f.state != afterEscO && b == '[': // can come twice: F1 on the Linux console is ESC [ [ A
+		f.state = inSequence
+	case f.state != afterEsc && b < '@' && b != '$': // parameters such as 1;5; rxvt ends some keys with $
+		// still in the sequence
+	default:
+		f.state = plainKeys
+	}
+	return false
+}
+
+// handleInput applies the queued keys and stops the game once the input has
+// ended. It takes at most one full queue, so endless input can't hold up a frame.
 func (g *Game) handleInput() {
-	for {
+	for range cap(g.PressedKey) {
 		select {
-		case k := <-g.PressedKey:
+		case k, ok := <-g.PressedKey:
+			if !ok {
+				g.Stop()
+				return
+			}
 			g.applyKey(k)
+			if !g.isRunning {
+				return
+			}
 		default:
 			return
 		}
@@ -355,15 +477,15 @@ func (g *Game) handleInput() {
 
 func (g *Game) applyKey(k byte) {
 	switch k {
-	case 'q', 3: // q or Ctrl-C
+	case 'q', 'Q', 3: // q or Ctrl-C
 		g.Stop()
-	case 'a':
+	case 'a', 'A':
 		g.tryMove(-1, 0)
-	case 'd':
+	case 'd', 'D':
 		g.tryMove(1, 0)
-	case 's':
+	case 's', 'S':
 		g.softDrop()
-	case 'w':
+	case 'w', 'W':
 		g.tryRotate()
 	}
 }
@@ -382,7 +504,7 @@ func (g *Game) tryMove(dx, dy int) bool {
 
 func (g *Game) softDrop() {
 	if g.tryMove(0, 1) {
-		g.tickCount = 0
+		g.lastFall = time.Now()
 	}
 }
 
@@ -475,6 +597,18 @@ func (g *Game) spawnNext() {
 	g.ActivePiece = &Piece{Position: pos, shp: shp, color: col}
 }
 
+// applyGravity moves the piece down when a step is due at now. The next step
+// counts from when this one was due, so delays don't add up. Whole intervals
+// missed in a long pause are skipped.
+func (g *Game) applyGravity(now time.Time) {
+	late := now.Sub(g.lastFall) - fallInterval
+	if late < 0 {
+		return
+	}
+	g.lastFall = now.Add(-(late % fallInterval))
+	g.gravityStep()
+}
+
 func (g *Game) gravityStep() {
 	if g.ActivePiece == nil || g.paused() {
 		return
@@ -533,13 +667,13 @@ func (g *Game) clearCompletedRows() int {
 }
 
 func (g *Game) loop() {
+	g.lastFall = time.Now()
 	for g.isRunning {
 		g.handleInput()
-		g.tickCount++
-		if g.tickCount >= g.fallEvery {
-			g.tickCount = 0
-			g.gravityStep()
+		if !g.isRunning {
+			return
 		}
+		g.applyGravity(time.Now())
 		g.Render()
 		time.Sleep(tickDuration)
 	}

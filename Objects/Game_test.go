@@ -2,8 +2,6 @@ package Objects
 
 import (
 	"bytes"
-	"io"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -12,8 +10,11 @@ import (
 
 func newTestGame(w, h int) *Game {
 	g := &Game{
+		isRunning:  true,
 		DrawBuffer: new(bytes.Buffer),
 		GameBoard:  &Board{Width: w, Height: h},
+		PressedKey: make(chan byte, keyQueueSize),
+		frames:     make(chan string, 1),
 	}
 	g.FillBoard(w, h)
 	return g
@@ -188,26 +189,11 @@ func TestRenderFrameErasesBelowTheBoard(t *testing.T) {
 	}
 }
 
-func TestRenderWritesOneSynchronizedFrame(t *testing.T) {
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-	stdout := os.Stdout
-	os.Stdout = w
-	defer func() { os.Stdout = stdout }()
-
+func TestRenderQueuesOneSynchronizedFrame(t *testing.T) {
 	g := newTestGame(8, 6)
 	g.Render()
-	w.Close()
-
-	out, err := io.ReadAll(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := string(out), "\033[?2026h"+g.DrawBuffer.String()+"\033[?2026l"; got != want {
-		t.Fatalf("Render wrote %q, want %q", got, want)
+	if got, want := <-g.frames, "\033[?2026h"+g.DrawBuffer.String()+"\033[?2026l"; got != want {
+		t.Fatalf("Render queued %q, want %q", got, want)
 	}
 }
 
