@@ -64,6 +64,11 @@ const (
 	wrapOff  = "\033[?7l"
 	wrapOn   = "\033[?7h"
 	nextLine = "\r\033[B"
+
+	// Vim's and Neovim's terminals wrap a two-column symbol that starts in the
+	// last column even with wrapping off. Moving right and back first leaves the
+	// cursor where it was, but never in the last column.
+	avoidLastColumn = "\033[C\b"
 )
 
 func (g *Game) FillBoard(width, height int) {
@@ -177,12 +182,18 @@ func (g *Game) header() string {
 	return score
 }
 
-// renderTooSmall draws the message shown while the game is paused, cut off
-// where the window ends.
+// renderTooSmall draws the longest message that fits the window while the game
+// is paused. If even the needed size does not fit, it is cut off.
 func (g *Game) renderTooSmall() {
 	width, height := g.minSize()
-	lines := wrapText(fmt.Sprintf("Window too small: need %dx%d, have %dx%d. Paused, q quits.",
-		width, height, g.termWidth, g.termHeight), g.termWidth)
+	size := fmt.Sprintf("%dx%d", width, height)
+	have := fmt.Sprintf(", have %dx%d. Paused, q quits.", g.termWidth, g.termHeight)
+	var lines []string
+	for _, msg := range []string{"Window too small: need " + size + have, "Window too small: need " + size, "Need " + size, size} {
+		if lines = wrapText(msg, g.termWidth); len(lines) <= g.termHeight {
+			break
+		}
+	}
 	lines = lines[:min(len(lines), g.termHeight)]
 	last := len(lines) - 1
 	for _, line := range lines[:last] {
@@ -241,11 +252,14 @@ func (g *Game) renderFrame() {
 	}
 	for y, row := range g.GameBoard.Brd {
 		for x, cell := range row {
+			sym := g.symbolFor(cell)
 			if overlay[Position{X: x, Y: y}] {
-				g.DrawBuffer.WriteString(pieceSym)
-			} else {
-				g.DrawBuffer.WriteString(g.symbolFor(cell))
+				sym = pieceSym
 			}
+			if g.sizeKnown() && sym != EmptyCellSymbol {
+				g.DrawBuffer.WriteString(avoidLastColumn)
+			}
+			g.DrawBuffer.WriteString(sym)
 		}
 		width := 2 * len(row) // every symbol is two columns wide
 		if y < len(g.GameBoard.Brd)-1 {

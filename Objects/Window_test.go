@@ -49,8 +49,8 @@ func TestFrameFitsTheWindowAtAnySize(t *testing.T) {
 					if !strings.Contains(lines[0], "Score: ") || !slices.Equal(lines[1:23], boardLines()) {
 						t.Fatalf("%dx%d: part of the game is missing:\n%s", width, height, strings.Join(lines, "\n"))
 					}
-				} else if !strings.HasPrefix("Windowtoosmall:need24x23", firstChars(lines, 24)) {
-					t.Fatalf("%dx%d: no message:\n%s", width, height, strings.Join(lines, "\n"))
+				} else if !showsNeededSize(lines, width) {
+					t.Fatalf("%dx%d: the needed size is missing:\n%s", width, height, strings.Join(lines, "\n"))
 				}
 
 				s.erased = 0
@@ -65,21 +65,36 @@ func TestFrameFitsTheWindowAtAnySize(t *testing.T) {
 	}
 }
 
-// firstChars returns up to n characters of the lines, without spaces.
-func firstChars(lines []string, n int) string {
-	text := strings.ReplaceAll(strings.Join(lines, ""), " ", "")
-	return text[:min(n, len(text))]
+// showsNeededSize reports whether the lines show 24x23: on one line if the
+// window is wide enough, else split across lines. Windows with fewer than five
+// cells have to show as much of it as fits.
+func showsNeededSize(lines []string, width int) bool {
+	const size = "24x23"
+	if width >= len(size) {
+		return slices.ContainsFunc(lines, func(line string) bool { return strings.Contains(line, size) })
+	}
+	return strings.Contains(strings.Join(lines, ""), size[:min(width*len(lines), len(size))])
 }
 
 // The window can shrink after its size was read.
 func TestFrameForALargerWindowDoesNotScroll(t *testing.T) {
 	for _, drawn := range [][2]int{{80, 30}, {67, 23}, {24, 23}, {80, 20}} {
-		for width := 1; width <= drawn[0]; width++ {
-			for height := 1; height <= drawn[1]; height++ {
-				s := newScreen(width, height, " ")
-				sizedGame(0, drawn[0], drawn[1]).drawOn(t, s)
-				if s.scrolled != 0 {
-					t.Fatalf("a %dx%d frame scrolled a %dx%d window by %d rows", drawn[0], drawn[1], width, height, s.scrolled)
+		for _, wrapsWide := range []bool{false, true} {
+			// Terminals that wrap wide symbols do so in a one-column window
+			// whatever the frame does, so the model does not cover that.
+			first := 1
+			if wrapsWide {
+				first = 2
+			}
+			for width := first; width <= drawn[0]; width++ {
+				for height := 1; height <= drawn[1]; height++ {
+					s := newScreen(width, height, " ")
+					s.wrapsWide = wrapsWide
+					sizedGame(0, drawn[0], drawn[1]).drawOn(t, s)
+					if s.scrolled != 0 {
+						t.Fatalf("a %dx%d frame scrolled a %dx%d window by %d rows (wraps wide symbols: %v)",
+							drawn[0], drawn[1], width, height, s.scrolled, wrapsWide)
+					}
 				}
 			}
 		}
@@ -103,7 +118,13 @@ func TestHeaderAndMessageFitTheWindow(t *testing.T) {
 		{98700, 24, 23, []string{"Score: 98700"}},
 		{0, 80, 22, []string{"Window too small: need 24x23, have 80x22. Paused, q quits.", ""}},
 		{0, 23, 40, []string{"Window too small: need", "24x23, have 23x40.", "Paused, q quits.", ""}},
-		{0, 10, 2, []string{"Window too", "small:"}},
+		{0, 27, 1, []string{"Need 24x23"}},
+		{0, 28, 1, []string{"Window too small: need 24x23"}},
+		{0, 24, 1, []string{"Need 24x23"}},
+		{0, 10, 3, []string{"Window too", "small:", "need 24x23"}},
+		{0, 10, 2, []string{"Need 24x23", ""}},
+		{0, 9, 1, []string{"24x23"}},
+		{0, 3, 2, []string{"24x", "23"}},
 	} {
 		lines := sizedGame(tt.score, tt.width, tt.height).drawOn(t, newScreen(tt.width, tt.height, "x"))
 		if got := lines[:len(tt.want)]; !slices.Equal(got, tt.want) {

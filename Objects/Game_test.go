@@ -214,13 +214,14 @@ func TestRenderWritesOneSynchronizedFrame(t *testing.T) {
 // screen models a terminal that, like Vim's and Neovim's, keeps the cursor on
 // the last column after filling it and erases that column on ESC[K.
 type screen struct {
-	width    int
-	cells    [][]string
-	row, col int
-	wrap     bool // the last column was just filled; the next character wraps
-	noWrap   bool // automatic wrapping is off
-	erased   int  // visible characters erased so far
-	scrolled int  // rows scrolled off the top so far
+	width     int
+	cells     [][]string
+	row, col  int
+	wrap      bool // the last column was just filled; the next character wraps
+	noWrap    bool // automatic wrapping is off
+	wrapsWide bool // two-column symbols wrap even then, as in Vim and Neovim
+	erased    int  // visible characters erased so far
+	scrolled  int  // rows scrolled off the top so far
 }
 
 func newScreen(width, height int, fill string) *screen {
@@ -258,7 +259,7 @@ func (s *screen) put(r rune) {
 	if r >= 0x2B1B { // the board's square symbols
 		w = 2
 	}
-	if w > s.width || s.noWrap && s.col+w > s.width {
+	if w > s.width || s.noWrap && !(s.wrapsWide && w == 2) && s.col+w > s.width {
 		return // no room for it
 	}
 	if s.wrap || s.col+w > s.width {
@@ -293,6 +294,10 @@ func (s *screen) write(t *testing.T, out string) {
 			out = rest
 		} else if rest, ok := strings.CutPrefix(out, "\r\033[B"); ok {
 			s.row, s.col, s.wrap, out = min(s.row+1, len(s.cells)-1), 0, false, rest
+		} else if rest, ok := strings.CutPrefix(out, "\033[C"); ok {
+			s.col, s.wrap, out = min(s.col+1, s.width-1), false, rest
+		} else if rest, ok := strings.CutPrefix(out, "\b"); ok {
+			s.col, s.wrap, out = max(s.col-1, 0), false, rest
 		} else if rest, ok := strings.CutPrefix(out, "\033[?7l"); ok {
 			s.noWrap, out = true, rest
 		} else if rest, ok := strings.CutPrefix(out, "\033[?7h"); ok {
