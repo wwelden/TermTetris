@@ -1,10 +1,13 @@
 package Objects
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/term"
@@ -41,7 +44,7 @@ type terminal struct {
 	mu    sync.Mutex
 	out   io.Writer
 	state screenState
-	err   error // why the screen could not be set up
+	err   error // the first write or setup that failed, which ends the game
 
 	// The shell's settings, nil if stdin is no terminal.
 	saved atomic.Pointer[term.State]
@@ -54,14 +57,17 @@ type terminal struct {
 	neverSuspend bool        // whoever started the game can't be suspended
 	wholeJob     atomic.Bool // the next suspend is for everything in the job
 
-	handedOver bool // the shell got its settings back when the game was suspended
+	handedOver bool        // the shell got its settings back when the game was suspended
+	ending     atomic.Bool // the terminal is closed, or about to be
 }
 
 // open remembers the terminal's settings and changes them for the game. It
 // leaves the output to watchSignals, which begins with enter.
 func (t *terminal) open(out io.Writer) error {
 	t.out = out
-	t.startSignals()
+	if err := t.startSignals(); err != nil {
+		return err
+	}
 	if fd := int(os.Stdin.Fd()); term.IsTerminal(fd) {
 		saved, err := term.MakeRaw(fd)
 		if err != nil {
@@ -88,6 +94,9 @@ func (t *terminal) enter() {
 		return
 	}
 	t.redraw.Store(true)
+	if t.err != nil {
+		return
+	}
 	if t.hasKeyboard() {
 		previous, err := term.MakeRaw(int(os.Stdin.Fd()))
 		if err != nil {
@@ -108,17 +117,21 @@ func (t *terminal) enter() {
 
 // leave gives the terminal back to the shell and prints result there. Nothing
 // is drawn afterwards until enter, and never again if next is closed. Calling
-// it twice is safe.
+// it twice is safe. It returns the first error of the whole game.
 func (t *terminal) leave(next screenState, result string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.state == closed {
 		return nil
 	}
+	var restoreErr error
 	restore := t.state != suspended
-	if restore && next == closed {
-		// Settings first: unlike the output, this can't get stuck.
-		t.restoreSettings()
+	if next == closed {
+		t.ending.Store(true)
+		if restore {
+			// Settings first: unlike the output, this can't get stuck.
+			_, restoreErr = t.restoreSettings()
+		}
 	}
 	if t.state == playing {
 		// The erase is for terminals without an alternate screen, where the
@@ -129,10 +142,24 @@ func (t *terminal) leave(next screenState, result string) error {
 	_, err := io.WriteString(t.out, result)
 	if restore && next == suspended {
 		// Settings last, so that q still works while the output is stuck.
-		t.handedOver = t.restoreSettings()
+		t.handedOver, _ = t.restoreSettings()
 	}
-	t.state = next
-	return err
+	if err == nil || next == closed { // otherwise leaving for good tries again
+		t.state = next
+	}
+	t.fail(err)
+	if t.err != nil {
+		return drawError(t.err)
+	}
+	return restoreErr
+}
+
+// fail has the next write return err, unless there was an error before. The
+// caller holds mu.
+func (t *terminal) fail(err error) {
+	if t.err == nil {
+		t.err = err
+	}
 }
 
 // leaveForGood is leave for a process that is about to end. If a write to a
@@ -145,23 +172,29 @@ func (t *terminal) leaveForGood(wait time.Duration, result string) error {
 	case err := <-left:
 		return err
 	case <-time.After(wait):
-		t.restoreSettings()
-		return nil
+		_, err := t.restoreSettings()
+		return err
 	}
 }
 
 // restoreSettings puts back the settings and discards unread input, so the
-// shell doesn't get it. A background process must leave both to the shell, and
-// then it returns false.
-func (t *terminal) restoreSettings() bool {
+// shell doesn't get it. It reports whether it did: a background process must
+// leave both to the shell.
+func (t *terminal) restoreSettings() (bool, error) {
 	saved := t.saved.Load()
 	if saved == nil || !inForeground() {
-		return false
+		return false, nil
 	}
 	fd := int(os.Stdin.Fd())
-	_ = term.Restore(fd, saved)
+	err := term.Restore(fd, saved)
+	for tries := 1; errors.Is(err, syscall.EINTR) && tries < 10; tries++ {
+		err = term.Restore(fd, saved)
+	}
 	discardUnread(fd)
-	return true
+	if err != nil {
+		return false, fmt.Errorf("could not restore the terminal's settings: %w", err)
+	}
+	return true, nil
 }
 
 // write draws on the game's screen, or does nothing while the shell has it.

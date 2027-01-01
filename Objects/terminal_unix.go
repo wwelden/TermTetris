@@ -4,6 +4,7 @@ package Objects
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -13,11 +14,14 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"golang.org/x/term"
 )
+
+var errBackground = errors.New("the keyboard belongs to another job, and no shell can bring the game to the foreground")
 
 // startSignals begins catching signals and waits until the game is in the
 // foreground, where it may change the terminal.
-func (t *terminal) startSignals() {
+func (t *terminal) startSignals() error {
 	t.sigs = make(chan os.Signal, 8)
 	t.cont = make(chan os.Signal, 1)
 	t.neverSuspend = suspendIgnored()
@@ -26,9 +30,7 @@ func (t *terminal) startSignals() {
 	signal.Notify(make(chan os.Signal), unix.SIGTTIN)
 	signal.Notify(t.cont, unix.SIGCONT)
 	t.catchSignals()
-	for !soonInForeground() {
-		t.stopProcess(false)
-	}
+	return t.waitForForeground()
 }
 
 func (t *terminal) catchSignals() {
@@ -55,15 +57,34 @@ func (t *terminal) watchSignals() {
 			t.untilFatal(func() { err = t.leave(suspended, "") })
 			wholeJob := t.wholeJob.Swap(false)
 			if err != nil {
-				continue // enter fails too, which ends the game
+				continue // the next write returns it too, which ends the game
 			}
 			t.stopProcess(wholeJob)
 		case <-t.cont: // for example after SIGSTOP, which can't be caught
 		}
-		for !soonInForeground() { // resumed with bg
-			t.stopProcess(false)
+		if err := t.waitForForeground(); err != nil { // resumed with bg
+			t.untilFatal(func() {
+				t.mu.Lock()
+				defer t.mu.Unlock()
+				t.fail(err)
+			})
 		}
 	}
+}
+
+// waitForForeground stops the game for as long as it is in the background. It
+// gives up if the system doesn't let it stop, because then there is no shell
+// that could bring it to the foreground.
+func (t *terminal) waitForForeground() error {
+	for ignored := 0; ignored < 5; ignored++ {
+		if soonInForeground() {
+			return nil
+		}
+		if t.stopProcess(false) {
+			ignored = -1
+		}
+	}
+	return errBackground
 }
 
 // suspendJob does what Ctrl-Z does outside raw mode: it suspends everything
@@ -118,8 +139,9 @@ func (t *terminal) untilFatal(f func()) {
 // if wholeJob is set. It does nothing if the job was resumed already, since
 // nobody would resume it again. Fatal signals have their default action
 // meanwhile, so that they work even if the game is resumed in the background,
-// where it only stops again.
-func (t *terminal) stopProcess(wholeJob bool) {
+// where it only stops again. It returns false if the game was not resumed
+// because it did not stop.
+func (t *terminal) stopProcess(wholeJob bool) bool {
 	signal.Stop(t.sigs)
 	defer t.catchSignals()
 	for len(t.sigs) > 0 {
@@ -127,8 +149,11 @@ func (t *terminal) stopProcess(wholeJob bool) {
 	}
 	select {
 	case <-t.cont:
-		return
+		return true
 	default:
+	}
+	if t.ending.Load() {
+		return false
 	}
 	pid := unix.Getpid()
 	if wholeJob {
@@ -142,7 +167,15 @@ func (t *terminal) stopProcess(wholeJob bool) {
 	_ = unix.Kill(pid, unix.SIGTTOU)
 	select {
 	case <-t.cont:
+		return true
 	case <-time.After(200 * time.Millisecond): // it was ignored
+	}
+	// Or it took that long until the game was resumed, and both are ready.
+	select {
+	case <-t.cont:
+		return true
+	case <-time.After(20 * time.Millisecond):
+		return false
 	}
 }
 
@@ -208,10 +241,32 @@ func soonInForeground() bool {
 // terminal's settings. The system stops background processes that try. Without
 // a keyboard the game does neither, and drawing is allowed in the background.
 func inForeground() bool {
+	// Ask this first, because macOS has a process group for pipes too: 0.
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		return true
+	}
 	own, err := unix.Getpgid(0)
 	if err != nil {
 		return true
 	}
-	pgrp, err := unix.IoctlGetInt(int(os.Stdin.Fd()), unix.TIOCGPGRP)
-	return err != nil || pgrp == own
+	pgrp, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP)
+	return err != nil || processGroup(pgrp) == own
+}
+
+// hasUnread reports whether the terminal has input that the game had no time to
+// read yet.
+func hasUnread(fd int) bool {
+	if !term.IsTerminal(fd) {
+		return false
+	}
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(poll, 0)
+	return err == nil && n > 0 && poll[0].Revents&unix.POLLIN != 0
+}
+
+// processGroup fixes what IoctlGetInt returns. The system writes 32 bits, which
+// are the upper half of an int on a 64-bit big-endian processor.
+func processGroup(n int) int {
+	return int(int32(n) | int32(int64(n)>>32))
 }

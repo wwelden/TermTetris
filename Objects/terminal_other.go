@@ -8,9 +8,10 @@ import (
 	"syscall"
 )
 
-func (t *terminal) startSignals() {
+func (t *terminal) startSignals() error {
 	t.sigs = make(chan os.Signal, 1)
 	signal.Notify(t.sigs, os.Interrupt, syscall.SIGTERM)
+	return nil
 }
 
 func (t *terminal) watchSignals() {
@@ -25,3 +26,5 @@ func (t *terminal) suspendJob() {} // no job control
 func inForeground() bool { return true }
 
 func discardUnread(int) {}
+
+func hasUnread(int) bool { return false }

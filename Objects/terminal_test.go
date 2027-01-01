@@ -59,6 +59,57 @@ func TestWriteErrorStopsTheGame(t *testing.T) {
 	})
 }
 
+// failOnce fails only its first write, as after a passing hardware error.
+type failOnce struct {
+	written strings.Builder
+	failed  bool
+}
+
+func (f *failOnce) Write(p []byte) (int, error) {
+	if !f.failed {
+		f.failed = true
+		return 0, errBroken
+	}
+	return f.written.Write(p)
+}
+
+// The game ends with the error even if the next write works, and then it still
+// has to leave its screen.
+func TestFailedSuspendIsNotForgotten(t *testing.T) {
+	var out failOnce
+	tty := terminal{out: &out, state: playing}
+	if err := tty.leave(suspended, ""); !errors.Is(err, errBroken) {
+		t.Errorf("suspending returned %v, want %v", err, errBroken)
+	}
+	tty.enter()
+	if err := tty.write("frame"); !errors.Is(err, errBroken) {
+		t.Errorf("drawing returned %v, want %v", err, errBroken)
+	}
+	if err := tty.leave(closed, ""); !errors.Is(err, errBroken) {
+		t.Errorf("leaving returned %v, want %v", err, errBroken)
+	}
+	if got := out.written.String(); !strings.HasSuffix(got, altScreenOff) || strings.Contains(got, "frame") {
+		t.Errorf("wrote %q after the error", got)
+	}
+}
+
+func TestFailedRestoreIsAnError(t *testing.T) {
+	stdin := os.Stdin
+	defer func() { os.Stdin = stdin }()
+	r, w, err := os.Pipe() // has no settings to restore
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	os.Stdin = r
+	tty := terminal{out: io.Discard, state: playing}
+	tty.saved.Store(new(term.State))
+	if err := tty.leaveForGood(time.Second, ""); err == nil {
+		t.Error("there was no error")
+	}
+}
+
 func TestFailedResumeStopsTheGame(t *testing.T) {
 	stdin := os.Stdin
 	defer func() { os.Stdin = stdin }()

@@ -347,8 +347,8 @@ func (g *Game) Start() (err error) {
 	// Deferred so that it also runs when the game panics.
 	wait, result := stalledOutput, ""
 	defer func() {
-		if leaveErr := g.tty.leaveForGood(wait, result); leaveErr != nil && err == nil {
-			err = drawError(leaveErr)
+		if leaveErr := g.tty.leaveForGood(wait, result); err == nil {
+			err = leaveErr
 		}
 	}()
 	if err := g.tty.open(os.Stdout); err != nil {
@@ -390,8 +390,13 @@ func (g *Game) discardInput(written <-chan struct{}) bool {
 	playing := written == nil
 	keyboard := g.tty.hasKeyboard() // the shell gets nothing from a pipe
 	var quiet <-chan time.Time
-	if keyboard {
+	var quietSince time.Time
+	waitForQuiet := func() {
+		quietSince = time.Now() // first, or a pause in between would hide that the timer is late
 		quiet = time.After(inputQuiet)
+	}
+	if keyboard {
+		waitForQuiet()
 	}
 	keys := g.PressedKey
 	stalled, giveUp := time.After(exitTimeout), time.After(discardLimit)
@@ -419,13 +424,16 @@ func (g *Game) discardInput(written <-chan struct{}) bool {
 				sameKey.Reset(repeatLimit)
 			}
 			if keyboard {
-				quiet = time.After(inputQuiet)
+				waitForQuiet()
 			}
 		case <-quiet:
 			quiet = nil
-			if n := g.received.Load(); n != received { // special keys
+			n := g.received.Load() // this includes special keys
+			// If the timer is late, the game got no time to read either.
+			late := time.Since(quietSince) > inputQuiet*6/5
+			if n != received || len(keys) > 0 || late || hasUnread(int(os.Stdin.Fd())) {
 				received = n
-				quiet = time.After(inputQuiet)
+				waitForQuiet()
 			}
 		case <-written:
 			written = nil
