@@ -58,7 +58,7 @@ type terminal struct {
 	wholeJob     atomic.Bool // the next suspend is for everything in the job
 
 	handedOver bool        // the shell got its settings back when the game was suspended
-	ending     atomic.Bool // the terminal is closed, or about to be
+	ending     atomic.Bool // the game is over, so it can't be suspended anymore
 }
 
 // open remembers the terminal's settings and changes them for the game. It
@@ -142,7 +142,11 @@ func (t *terminal) leave(next screenState, result string) error {
 	_, err := io.WriteString(t.out, result)
 	if restore && next == suspended {
 		// Settings last, so that q still works while the output is stuck.
-		t.handedOver, _ = t.restoreSettings()
+		var restoreErr error
+		t.handedOver, restoreErr = t.restoreSettings()
+		if err == nil {
+			err = restoreErr
+		}
 	}
 	if err == nil || next == closed { // otherwise leaving for good tries again
 		t.state = next

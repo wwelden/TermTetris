@@ -53,6 +53,9 @@ func (t *terminal) watchSignals() {
 		select {
 		case sig := <-t.sigs:
 			t.dieIfFatal(sig)
+			for t.ending.Load() { // quitting goes on instead of a suspend
+				t.dieIfFatal(<-t.sigs)
+			}
 			var err error
 			t.untilFatal(func() { err = t.leave(suspended, "") })
 			wholeJob := t.wholeJob.Swap(false)

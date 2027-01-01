@@ -471,22 +471,31 @@ func TestQuitRightAfterCtrlZ(t *testing.T) {
 		for _, between := range []time.Duration{0, 50 * time.Millisecond} {
 			t.Run(fmt.Sprintf("%q after %v", keys, between), func(t *testing.T) {
 				t.Parallel()
-				s := newSession(t, 24, "main")
-				s.start()
-				s.read()
-				s.waitFor("Score:", 1)
-				if between == 0 {
-					s.send("\x1a" + keys)
-				} else {
-					s.send("\x1a")
-					time.Sleep(between)
-					s.send(keys)
-				}
-				s.waitForExit()
-				if !s.cmd.ProcessState.Success() {
-					t.Errorf("the game ended with %q", s.cmd.ProcessState)
-				}
-				s.checkRestored()
+				retryAfterGap(t, func() (problem string, gap time.Duration) {
+					s := newSession(t, 24, "main")
+					s.start()
+					s.read()
+					s.waitFor("Score:", 1)
+					if between == 0 {
+						s.send("\x1a" + keys)
+					} else {
+						start := time.Now()
+						s.send("\x1a")
+						time.Sleep(between)
+						s.send(keys)
+						gap = time.Since(start)
+					}
+					select {
+					case <-s.exited:
+					case <-time.After(patience):
+						return "the game did not exit", gap
+					}
+					if !s.cmd.ProcessState.Success() {
+						return fmt.Sprintf("the game ended with %q", s.cmd.ProcessState), gap
+					}
+					s.checkRestored()
+					return "", gap
+				})
 			})
 		}
 	}
@@ -495,39 +504,49 @@ func TestQuitRightAfterCtrlZ(t *testing.T) {
 // The score is the last thing written, after the writer has ended.
 func TestFailedLastWriteIsAnError(t *testing.T) {
 	t.Parallel()
-	s, display := newSession(t, 24, "main"), newSession(t, 24, "main")
-	s.cmd.Stdout = display.slave
-	s.start()
-	s.read()
-	display.readUntil("Score:")
-	s.send("q")
-	time.Sleep(45 * time.Millisecond) // the game waits for 100 ms without input
-	display.hangUp()
-	s.checkExitWithin(time.Second)
-	if got := s.cmd.ProcessState.ExitCode(); got != 1 {
-		t.Errorf("exit code is %d, want 1", got)
-	}
-	s.waitFor("termtetris: could not draw the game: write", 1)
+	retryAfterGap(t, func() (problem string, gap time.Duration) {
+		s, display := newSession(t, 24, "main"), newSession(t, 24, "main")
+		s.cmd.Stdout = display.slave
+		s.start()
+		s.read()
+		display.readUntil("Score:")
+		start := time.Now()
+		s.send("q")
+		time.Sleep(45 * time.Millisecond) // the game waits for 100 ms without input
+		display.hangUp()
+		gap = time.Since(start)
+		s.checkExitWithin(time.Second)
+		if got := s.cmd.ProcessState.ExitCode(); got != 1 {
+			return fmt.Sprintf("exit code is %d, want 1", got), gap
+		}
+		s.waitFor("termtetris: could not draw the game: write", 1)
+		return "", gap
+	})
 }
 
 // The game must not wait for fg to say why it ended.
 func TestFailedWriteWhileSuspendingEndsTheGame(t *testing.T) {
 	t.Parallel()
-	display := newSession(t, 24, "main")
-	s := newJob(t, `"$0" >`+display.slave.Name())
-	s.start()
-	s.read()
-	display.readUntil("Score:")
-	s.send("\x1a")
-	time.Sleep(40 * time.Millisecond) // the game discards input for 100 ms
-	display.hangUp()
-	s.waitFor("[back in the shell]", 1)
-	if before, _, _ := strings.Cut(s.output(), "[back in the shell]"); !strings.Contains(before, "termtetris: could not draw the game: write") {
-		t.Errorf("the game was suspended without an error: %q", before)
-	}
-	if got := s.settings(); got != s.before {
-		t.Errorf("terminal settings are %+v, want %+v", got, s.before)
-	}
+	retryAfterGap(t, func() (problem string, gap time.Duration) {
+		display := newSession(t, 24, "main")
+		s := newJob(t, `"$0" >`+display.slave.Name())
+		s.start()
+		s.read()
+		display.readUntil("Score:")
+		start := time.Now()
+		s.send("\x1a")
+		time.Sleep(40 * time.Millisecond) // the game discards input for 100 ms
+		display.hangUp()
+		gap = time.Since(start)
+		s.waitFor("[back in the shell]", 1)
+		if before, _, _ := strings.Cut(s.output(), "[back in the shell]"); !strings.Contains(before, "termtetris: could not draw the game: write") {
+			problem = fmt.Sprintf("the game was suspended without an error: %q", before)
+		}
+		if got := s.settings(); got != s.before {
+			t.Errorf("terminal settings are %+v, want %+v", got, s.before)
+		}
+		return problem, gap
+	})
 }
 
 // The writer hits the error, and Start has to report it.
@@ -583,7 +602,7 @@ func TestSlowPasteThatQuitsDoesNotReachTheShell(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			checkSlowPaste(t, text, false)
+			slowPaste{text: text, chunk: 2000}.check(t)
 		})
 	}
 }
@@ -591,53 +610,94 @@ func TestSlowPasteThatQuitsDoesNotReachTheShell(t *testing.T) {
 // After a pause the game must first read what arrived meanwhile.
 func TestPasteGoesOnWhileTheGameIsPaused(t *testing.T) {
 	t.Parallel()
-	checkSlowPaste(t, strings.Repeat("echo pasted line\n", 4_000), true)
+	slowPaste{
+		text: strings.Repeat("echo pasted line\n", 4_000), chunk: 2000,
+		pauseEvery: 4, pause: 300 * time.Millisecond, meanwhile: 2000,
+	}.check(t)
 }
 
-// checkSlowPaste checks that nothing of a paste that quits is left. If the test
-// itself was held up, the game rightly takes that for the end of the paste, so
-// only then it tries again.
-func checkSlowPaste(t *testing.T, text string, pauses bool) {
-	t.Helper()
-	const nearlyQuiet = 80 * time.Millisecond // the game waits for 100 ms without input
-	for try := 1; ; try++ {
-		problem, gap := slowPaste(t, text, pauses)
-		if problem == "" {
-			return
-		}
-		if gap < nearlyQuiet || try == 5 {
-			t.Fatalf("%s; the longest gap in it was %v", problem, gap)
-		}
-		t.Logf("trying again: %s, but there was a gap of %v in it", problem, gap)
+// The same when the game has to tell a paste from a held key. That happens 3 s
+// after q, in the middle of this pause, when it has seen too little for a paste.
+// What it does first then depends on luck, so this tries a few times.
+func TestPasteIsNoHeldKeyAfterAPause(t *testing.T) {
+	t.Parallel()
+	for i := range 6 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			slowPaste{
+				text: strings.Repeat("x", 6_000), chunk: 80,
+				pauseEvery: 30, pause: 1700 * time.Millisecond, meanwhile: 2700,
+			}.check(t)
+		})
 	}
 }
 
-// slowPaste sends a paste in chunks and returns what went wrong, and the
-// longest time without input until the game exited. It can also stop the game
-// now and then while the paste goes on, which doesn't count as a gap.
-func slowPaste(t *testing.T, text string, pauses bool) (problem string, longest time.Duration) {
+// retryAfterGap runs a test that has to keep up with how long the game waits for
+// more input. The test returns what went wrong and its longest gap. If it was
+// held up itself, the game rightly went on without it, so only then it tries
+// again.
+func retryAfterGap(t *testing.T, try func() (problem string, gap time.Duration)) {
+	t.Helper()
+	const nearlyQuiet = 80 * time.Millisecond // the game waits for 100 ms without input
+	for tries := 1; ; tries++ {
+		problem, gap := try()
+		if problem == "" {
+			return
+		}
+		if gap < nearlyQuiet || tries == 5 {
+			t.Fatalf("%s; the longest gap in the input was %v", problem, gap)
+		}
+		t.Logf("trying again: %s, but there was a gap of %v in the input", problem, gap)
+	}
+}
+
+// slowPaste is a paste that arrives in chunks, after a q.
+type slowPaste struct {
+	text  string
+	chunk int // bytes
+
+	// The game is stopped after every so many chunks, while more bytes arrive.
+	pauseEvery int
+	pause      time.Duration
+	meanwhile  int
+}
+
+// check checks that nothing of the paste is left.
+func (p slowPaste) check(t *testing.T) {
+	t.Helper()
+	retryAfterGap(t, func() (string, time.Duration) { return p.send(t) })
+}
+
+// send returns what went wrong, and the longest time without input until the
+// game exited. A pause of the game doesn't count.
+func (p slowPaste) send(t *testing.T) (problem string, longest time.Duration) {
 	t.Helper()
 	s := newSession(t, 24, "main")
 	s.start()
 	s.read()
 	s.waitFor("Score:", 1)
 
-	paste := "q" + text + "echo hello\n"
+	paste := "q" + p.text + "echo hello\n"
 	var mu sync.Mutex // for the next two
 	var gap time.Duration
 	last := time.Now() // before a write, since a pause right after it also delays the next
-	pasted := make(chan struct{})
+	pasted, progress := make(chan struct{}), make(chan struct{}, 1)
 	go func() {
 		defer close(pasted)
 		for i := 1; len(paste) > 0; i++ {
-			pause := pauses && i%4 == 0
+			n := min(p.chunk, len(paste))
+			pause := p.pauseEvery > 0 && i%p.pauseEvery == 0
 			if pause {
 				_ = s.cmd.Process.Signal(unix.SIGSTOP)
+				n = min(p.meanwhile, len(paste))
 			}
-			n := min(2000, len(paste))
 			start := time.Now()
 			_, _ = s.master.WriteString(paste[:n])
 			paste = paste[n:]
+			select {
+			case progress <- struct{}{}:
+			default:
+			}
 			select {
 			case <-s.exited: // nobody reads the rest, so it can get stuck
 			default:
@@ -646,7 +706,7 @@ func slowPaste(t *testing.T, text string, pauses bool) (problem string, longest 
 				mu.Unlock()
 			}
 			if pause {
-				time.Sleep(300 * time.Millisecond)
+				time.Sleep(p.pause)
 				start = time.Now()
 				_ = s.cmd.Process.Signal(unix.SIGCONT)
 			}
@@ -658,6 +718,19 @@ func slowPaste(t *testing.T, text string, pauses bool) (problem string, longest 
 			}
 		}
 	}()
+	// However long the sender takes, the game must go on reading, and end soon
+	// after the paste.
+	for sending := true; sending; {
+		select {
+		case <-progress:
+		case <-pasted:
+			sending = false
+		case <-s.exited:
+			sending = false
+		case <-time.After(patience):
+			t.Fatal("the game stopped reading the paste")
+		}
+	}
 	s.waitForExit()
 	mu.Lock()
 	longest = max(gap, time.Since(last))
@@ -677,18 +750,65 @@ func slowPaste(t *testing.T, text string, pauses bool) (problem string, longest 
 // The shell would recall its last command, for example.
 func TestArrowKeyHeldWhileQuittingDoesNotReachTheShell(t *testing.T) {
 	t.Parallel()
-	s := newSession(t, 24, "main")
-	s.start()
-	s.read()
-	s.waitFor("Score:", 1)
-	s.send("q")
-	for range 30 {
-		s.send("\x1b[A")
-		time.Sleep(30 * time.Millisecond)
+	retryAfterGap(t, func() (problem string, gap time.Duration) {
+		s := newSession(t, 24, "main")
+		s.start()
+		s.read()
+		s.waitFor("Score:", 1)
+		last := time.Now()
+		s.send("q")
+		for range 30 {
+			start := time.Now()
+			s.send("\x1b[A")
+			gap = max(gap, time.Since(last))
+			last = start
+			time.Sleep(30 * time.Millisecond)
+		}
+		s.waitForExit()
+		s.checkRestored()
+		if n := s.inputLeft(); n != 0 {
+			problem = fmt.Sprintf("%d bytes are left for the shell", n)
+		}
+		return problem, gap
+	})
+}
+
+// After q the game still discards input for a moment. A suspend comes too late
+// then, but a fatal signal doesn't have to wait.
+func TestSignalRightAfterQuit(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		sig   syscall.Signal
+		after time.Duration
+		want  string
+	}{
+		{unix.SIGTSTP, 30 * time.Millisecond, "[status 0]"},
+		{unix.SIGTSTP, 50 * time.Millisecond, "[status 0]"},
+		{unix.SIGTSTP, 70 * time.Millisecond, "[status 0]"},
+		{unix.SIGTERM, 50 * time.Millisecond, "[status 143]"},
+	} {
+		t.Run(fmt.Sprintf("%v after %v", tt.sig, tt.after), func(t *testing.T) {
+			t.Parallel()
+			retryAfterGap(t, func() (problem string, gap time.Duration) {
+				s := newSession(t, 24, "main", "sh", "-mc", `"$0"; echo "[status $?]"`, os.Args[0])
+				s.start()
+				s.read()
+				s.waitFor("Score:", 1)
+				game, start := s.job(), time.Now()
+				s.send("q")
+				time.Sleep(tt.after)
+				_ = unix.Kill(game, tt.sig)
+				gap = time.Since(start)
+				s.waitFor("[status ", 1)
+				s.waitForExit()
+				s.checkRestored()
+				if out := s.output(); !strings.Contains(out, tt.want) {
+					problem = fmt.Sprintf("the game ended with %q, want %q", out[strings.LastIndex(out, "[status "):], tt.want)
+				}
+				return problem, gap
+			})
+		})
 	}
-	s.waitForExit()
-	s.checkRestored()
-	s.checkNothingLeft()
 }
 
 // Shorter pastes fit into the terminal's buffers, so the game can be done before
@@ -847,14 +967,21 @@ func TestRefusesToStartWithoutATerminalForOutput(t *testing.T) {
 // Only the keyboard belongs to the foreground. Drawing doesn't need it.
 func TestPipedKeysInTheBackground(t *testing.T) {
 	t.Parallel()
-	s := newSession(t, 24, "main", "sh", "-mc", `{ sleep 1; echo q; } | "$0" & wait; echo "[done]"`, os.Args[0])
+	s := newSession(t, 24, "main", "sh", "-mc", `"$0" & wait; echo "[done]"`, os.Args[0])
+	s.cmd.Stdin = nil
+	w, err := s.cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
 	s.start()
 	s.read()
+	s.waitFor("Score:", 3) // two falls
+	if _, err := io.WriteString(w, "q"); err != nil {
+		t.Fatal(err)
+	}
 	s.waitFor("Final score: 0", 1)
 	s.waitFor("[done]", 1)
-	if frames := strings.Count(s.output(), "Score:"); frames < 2 {
-		t.Errorf("drew %d frames in a second", frames)
-	}
 	s.waitForExit()
 	s.checkRestored()
 }

@@ -359,6 +359,7 @@ func (g *Game) Start() (err error) {
 
 	g.spawnNext()
 	g.loop()
+	g.tty.ending.Store(true)
 
 	deadline := time.Now().Add(exitTimeout)
 	close(g.frames)
@@ -389,24 +390,36 @@ func drawError(err error) error {
 func (g *Game) discardInput(written <-chan struct{}) bool {
 	playing := written == nil
 	keyboard := g.tty.hasKeyboard() // the shell gets nothing from a pipe
+	keys := g.PressedKey
+	// behind reports whether the game may not have seen all input that arrived
+	// until a timer was due. If the timer is late, it got no time to read either.
+	const catchUp = inputQuiet / 5
+	behind := func(due time.Time) bool {
+		return time.Since(due) > catchUp || len(keys) > 0 || hasUnread(int(os.Stdin.Fd()))
+	}
+	// Both set due first, or a pause in between would hide that the timer is late.
 	var quiet <-chan time.Time
-	var quietSince time.Time
+	var quietDue time.Time
 	waitForQuiet := func() {
-		quietSince = time.Now() // first, or a pause in between would hide that the timer is late
+		quietDue = time.Now().Add(inputQuiet)
 		quiet = time.After(inputQuiet)
 	}
 	if keyboard {
 		waitForQuiet()
 	}
-	keys := g.PressedKey
 	stalled, giveUp := time.After(exitTimeout), time.After(discardLimit)
 	// A key that is held down sends the same character again and again, or no
 	// key at all if it is a special key, and far fewer bytes than a paste.
 	var last byte
 	received := g.received.Load()
 	sameKeySince := received
-	sameKey := time.NewTimer(repeatLimit)
-	defer sameKey.Stop()
+	var sameKey <-chan time.Time
+	var sameKeyDue time.Time
+	checkSameKey := func(after time.Duration) {
+		sameKeyDue = time.Now().Add(after)
+		sameKey = time.After(after)
+	}
+	checkSameKey(repeatLimit)
 	for quiet != nil || written != nil {
 		select {
 		case k, ok := <-keys:
@@ -421,7 +434,7 @@ func (g *Game) discardInput(written <-chan struct{}) bool {
 			received = g.received.Load()
 			if k != last {
 				last, sameKeySince = k, received
-				sameKey.Reset(repeatLimit)
+				checkSameKey(repeatLimit)
 			}
 			if keyboard {
 				waitForQuiet()
@@ -429,9 +442,7 @@ func (g *Game) discardInput(written <-chan struct{}) bool {
 		case <-quiet:
 			quiet = nil
 			n := g.received.Load() // this includes special keys
-			// If the timer is late, the game got no time to read either.
-			late := time.Since(quietSince) > inputQuiet*6/5
-			if n != received || len(keys) > 0 || late || hasUnread(int(os.Stdin.Fd())) {
+			if n != received || behind(quietDue) {
 				received = n
 				waitForQuiet()
 			}
@@ -441,13 +452,17 @@ func (g *Game) discardInput(written <-chan struct{}) bool {
 			if written != nil {
 				return false
 			}
-		case <-sameKey.C:
-			n := g.received.Load()
-			if n-sameKeySince < repeatBytes {
+		case <-sameKey:
+			wasBehind := behind(sameKeyDue) // before the count, which may still grow
+			switch n := g.received.Load(); {
+			case n-sameKeySince >= repeatBytes:
+				sameKeySince = n
+				checkSameKey(repeatLimit)
+			case wasBehind:
+				checkSameKey(catchUp)
+			default:
 				return true
 			}
-			sameKeySince = n
-			sameKey.Reset(repeatLimit)
 		case <-giveUp:
 			return true
 		}

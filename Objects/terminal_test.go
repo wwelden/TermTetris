@@ -108,6 +108,20 @@ func TestFailedRestoreIsAnError(t *testing.T) {
 	if err := tty.leaveForGood(time.Second, ""); err == nil {
 		t.Error("there was no error")
 	}
+
+	// Ctrl-Z must not leave the shell in raw mode. The game ends instead, which
+	// tries again.
+	tty = terminal{out: io.Discard, state: playing}
+	tty.saved.Store(new(term.State))
+	if err := tty.leave(suspended, ""); err == nil {
+		t.Error("there was no error for suspending")
+	}
+	if err := tty.write("frame"); err == nil {
+		t.Error("the game goes on")
+	}
+	if tty.state != playing {
+		t.Error("leaving for good would not restore the settings")
+	}
 }
 
 func TestFailedResumeStopsTheGame(t *testing.T) {
