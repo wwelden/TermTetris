@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/signal"
 	"runtime"
 	"strconv"
@@ -52,8 +51,13 @@ func (t *terminal) watchSignals() {
 		select {
 		case sig := <-t.sigs:
 			t.dieIfFatal(sig)
-			t.untilFatal(func() { _ = t.leave(suspended, "") })
-			t.stopProcess(t.wholeJob.Swap(false))
+			var err error
+			t.untilFatal(func() { err = t.leave(suspended, "") })
+			wholeJob := t.wholeJob.Swap(false)
+			if err != nil {
+				continue // enter fails too, which ends the game
+			}
+			t.stopProcess(wholeJob)
 		case <-t.cont: // for example after SIGSTOP, which can't be caught
 		}
 		for !soonInForeground() { // resumed with bg
@@ -169,20 +173,14 @@ func die(sig os.Signal) {
 
 // suspendIgnored reports whether the game was started with SIGTSTP ignored, as
 // by a script that must not be suspended. Stopping only the game would hang it.
-// Go can't tell, but Linux lists the ignored signals in a file, and ps does
-// elsewhere.
+// Go can't tell, but Linux lists the ignored signals in a file.
 func suspendIgnored() bool {
 	status, err := os.ReadFile("/proc/self/status")
 	if err != nil {
-		return suspendIgnoredByPs()
+		return suspendIgnoredWithoutProc()
 	}
 	_, rest, _ := bytes.Cut(status, []byte("\nSigIgn:"))
 	mask, _, _ := bytes.Cut(rest, []byte("\n"))
-	return hasSuspend(mask)
-}
-
-func suspendIgnoredByPs() bool {
-	mask, _ := exec.Command("ps", "-o", "sigignore=", "-p", strconv.Itoa(os.Getpid())).Output()
 	return hasSuspend(mask)
 }
 
@@ -206,18 +204,14 @@ func soonInForeground() bool {
 	return false
 }
 
-// inForeground reports whether the game may change the terminal. The system
-// stops background processes that try.
+// inForeground reports whether the game may read keys and change the
+// terminal's settings. The system stops background processes that try. Without
+// a keyboard the game does neither, and drawing is allowed in the background.
 func inForeground() bool {
 	own, err := unix.Getpgid(0)
 	if err != nil {
 		return true
 	}
-	for _, f := range []*os.File{os.Stdin, os.Stdout} {
-		pgrp, err := unix.IoctlGetInt(int(f.Fd()), unix.TIOCGPGRP)
-		if err == nil && pgrp != own {
-			return false
-		}
-	}
-	return true
+	pgrp, err := unix.IoctlGetInt(int(os.Stdin.Fd()), unix.TIOCGPGRP)
+	return err != nil || pgrp == own
 }

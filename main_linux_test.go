@@ -127,6 +127,18 @@ func (s *session) read() {
 	}()
 }
 
+// readUntil reads only up to text. After read, hangUp would wait for the reader.
+func (s *session) readUntil(text string) {
+	s.t.Helper()
+	for seen, buf := "", make([]byte, 64<<10); !strings.Contains(seen, text); {
+		n, err := s.master.Read(buf)
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		seen += string(buf[:n])
+	}
+}
+
 // hangUp closes the terminal, so that writing to it fails.
 func (s *session) hangUp() {
 	s.t.Helper()
@@ -474,14 +486,7 @@ func TestFailedLastWriteIsAnError(t *testing.T) {
 	s.cmd.Stdout = display.slave
 	s.start()
 	s.read()
-	// Not with read, since closing the terminal would wait for that.
-	for seen, buf := "", make([]byte, 64<<10); !strings.Contains(seen, "Score:"); {
-		n, err := display.master.Read(buf)
-		if err != nil {
-			t.Fatal(err)
-		}
-		seen += string(buf[:n])
-	}
+	display.readUntil("Score:")
 	s.send("q")
 	time.Sleep(45 * time.Millisecond) // the game waits for 100 ms without input
 	display.hangUp()
@@ -490,6 +495,26 @@ func TestFailedLastWriteIsAnError(t *testing.T) {
 		t.Errorf("exit code is %d, want 1", got)
 	}
 	s.waitFor("termtetris: could not draw the game: write", 1)
+}
+
+// The game must not wait for fg to say why it ended.
+func TestFailedWriteWhileSuspendingEndsTheGame(t *testing.T) {
+	t.Parallel()
+	display := newSession(t, 24, "main")
+	s := newJob(t, `"$0" >`+display.slave.Name())
+	s.start()
+	s.read()
+	display.readUntil("Score:")
+	s.send("\x1a")
+	time.Sleep(40 * time.Millisecond) // the game discards input for 100 ms
+	display.hangUp()
+	s.waitFor("[back in the shell]", 1)
+	if before, _, _ := strings.Cut(s.output(), "[back in the shell]"); !strings.Contains(before, "termtetris: could not draw the game: write") {
+		t.Errorf("the game was suspended without an error: %q", before)
+	}
+	if got := s.settings(); got != s.before {
+		t.Errorf("terminal settings are %+v, want %+v", got, s.before)
+	}
 }
 
 // The writer hits the error, and Start has to report it.
@@ -535,30 +560,56 @@ func TestPasteThatQuitsDoesNotReachTheShell(t *testing.T) {
 	s.checkRestored()
 }
 
-// A paste over a slow connection can take longer than a key may be held down.
+// A paste over a slow connection can take longer than a key may be held down,
+// and can look like one.
 func TestSlowPasteThatQuitsDoesNotReachTheShell(t *testing.T) {
+	t.Parallel()
+	for name, text := range map[string]string{
+		"lines":         strings.Repeat("echo pasted line\n", 160_000/17),
+		"one character": strings.Repeat("x", 160_000) + "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newSession(t, 24, "main")
+			s.start()
+			s.read()
+			s.waitFor("Score:", 1)
+			paste := "q" + text + "echo hello\n"
+			pasted := make(chan struct{})
+			go func() {
+				defer close(pasted)
+				for len(paste) > 0 {
+					n := min(2000, len(paste))
+					_, _ = s.master.WriteString(paste[:n])
+					paste = paste[n:]
+					time.Sleep(50 * time.Millisecond)
+				}
+			}()
+			s.waitForExit()
+			select {
+			case <-pasted:
+			case <-time.After(time.Second):
+				t.Fatal("the game exited in the middle of the paste")
+			}
+			s.checkRestored()
+			s.checkNothingLeft()
+		})
+	}
+}
+
+// The shell would recall its last command, for example.
+func TestArrowKeyHeldWhileQuittingDoesNotReachTheShell(t *testing.T) {
 	t.Parallel()
 	s := newSession(t, 24, "main")
 	s.start()
 	s.read()
 	s.waitFor("Score:", 1)
-	paste := "q" + strings.Repeat("echo pasted line\n", 160_000/17) + "echo hello\n"
-	pasted := make(chan struct{})
-	go func() {
-		defer close(pasted)
-		for len(paste) > 0 {
-			n := min(2000, len(paste))
-			_, _ = s.master.WriteString(paste[:n])
-			paste = paste[n:]
-			time.Sleep(50 * time.Millisecond)
-		}
-	}()
-	s.waitForExit()
-	select {
-	case <-pasted:
-	case <-time.After(time.Second):
-		t.Fatal("the game exited in the middle of the paste")
+	s.send("q")
+	for range 30 {
+		s.send("\x1b[A")
+		time.Sleep(30 * time.Millisecond)
 	}
+	s.waitForExit()
 	s.checkRestored()
 	s.checkNothingLeft()
 }
@@ -705,6 +756,21 @@ func TestRefusesToStartWithoutATerminalForOutput(t *testing.T) {
 	if got := s.settings(); got != s.before {
 		t.Errorf("terminal settings are %+v, want %+v", got, s.before)
 	}
+}
+
+// Only the keyboard belongs to the foreground. Drawing doesn't need it.
+func TestPipedKeysInTheBackground(t *testing.T) {
+	t.Parallel()
+	s := newSession(t, 24, "main", "sh", "-mc", `{ sleep 1; echo q; } | "$0" & wait; echo "[done]"`, os.Args[0])
+	s.start()
+	s.read()
+	s.waitFor("Final score: 0", 1)
+	s.waitFor("[done]", 1)
+	if frames := strings.Count(s.output(), "Score:"); frames < 2 {
+		t.Errorf("drew %d frames in a second", frames)
+	}
+	s.waitForExit()
+	s.checkRestored()
 }
 
 // Stopping only the game would hang a script that can't be suspended.

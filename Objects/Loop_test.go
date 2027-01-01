@@ -345,28 +345,26 @@ func TestDiscardInput(t *testing.T) {
 	}{
 		{"nothing", 0, "", inputQuiet, inputQuiet},
 		{"slow paste", 400, strings.Repeat("echo pasted line\n", 10), 20*time.Second - 50*time.Millisecond, 20*time.Second + inputQuiet},
+		{"slow paste of one character", 400, strings.Repeat("x", 170), 20*time.Second - 50*time.Millisecond, 20*time.Second + inputQuiet},
 		{"held key", 1_000_000, "s", repeatLimit, repeatLimit + inputQuiet},
+		{"held special key", 1_000_000, "\x1b[1;5A", repeatLimit, repeatLimit + inputQuiet},
+		{"special key held for a second", 20, "\x1b[A", time.Second - 50*time.Millisecond, time.Second + inputQuiet},
 		{"endless input", 1_000_000, "ab", discardLimit, discardLimit},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				g := newTestGame(12, 22)
 				g.tty.saved.Store(new(term.State)) // there is a keyboard
-				over := make(chan struct{})
+				in, paste := io.Pipe()
+				go g.readInput(in)
+				pasted := make(chan struct{})
 				go func() {
+					defer close(pasted)
 					for range tt.chunks {
-						for _, k := range []byte(tt.chunk) {
-							select {
-							case g.PressedKey <- k:
-							case <-over:
-								return
-							}
-						}
-						select {
-						case <-time.After(50 * time.Millisecond):
-						case <-over:
+						if _, err := io.WriteString(paste, tt.chunk); err != nil {
 							return
 						}
+						time.Sleep(50 * time.Millisecond)
 					}
 				}()
 				close(g.written)
@@ -377,7 +375,8 @@ func TestDiscardInput(t *testing.T) {
 				if took := time.Since(start); took < tt.min || took > tt.max {
 					t.Errorf("discarding took %v, want %v to %v", took, tt.min, tt.max)
 				}
-				close(over)
+				in.Close()
+				<-pasted
 			})
 		})
 	}

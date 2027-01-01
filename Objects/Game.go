@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -21,6 +22,7 @@ type Game struct {
 	ActivePiece *Piece
 	PressedKey  chan byte
 	Score       int
+	received    atomic.Int64 // bytes of input so far, including those that are no keys
 
 	lastFall   time.Time   // when the active piece last fell, or was due to
 	frames     chan string // the newest frame, until writeOutput takes it
@@ -65,6 +67,7 @@ const (
 	exitTimeout  = 2 * time.Second        // how long quitting waits for the terminal to take output
 	inputQuiet   = 100 * time.Millisecond // a gap this long ends a paste
 	repeatLimit  = 3 * time.Second        // for a key that is never released
+	repeatBytes  = 3000                   // more than such a key sends in that time, but less than a paste
 	discardLimit = time.Minute            // for input that never ends
 
 	// Synchronized output (DEC mode 2026): the terminal shows everything
@@ -392,8 +395,11 @@ func (g *Game) discardInput(written <-chan struct{}) bool {
 	}
 	keys := g.PressedKey
 	stalled, giveUp := time.After(exitTimeout), time.After(discardLimit)
-	// A paste has different characters, unlike a key that is held down.
+	// A key that is held down sends the same character again and again, or no
+	// key at all if it is a special key, and far fewer bytes than a paste.
 	var last byte
+	received := g.received.Load()
+	sameKeySince := received
 	sameKey := time.NewTimer(repeatLimit)
 	defer sameKey.Stop()
 	for quiet != nil || written != nil {
@@ -407,8 +413,9 @@ func (g *Game) discardInput(written <-chan struct{}) bool {
 				g.Stop()
 				return true
 			}
+			received = g.received.Load()
 			if k != last {
-				last = k
+				last, sameKeySince = k, received
 				sameKey.Reset(repeatLimit)
 			}
 			if keyboard {
@@ -416,6 +423,10 @@ func (g *Game) discardInput(written <-chan struct{}) bool {
 			}
 		case <-quiet:
 			quiet = nil
+			if n := g.received.Load(); n != received { // special keys
+				received = n
+				quiet = time.After(inputQuiet)
+			}
 		case <-written:
 			written = nil
 		case <-stalled:
@@ -423,7 +434,12 @@ func (g *Game) discardInput(written <-chan struct{}) bool {
 				return false
 			}
 		case <-sameKey.C:
-			return true
+			n := g.received.Load()
+			if n-sameKeySince < repeatBytes {
+				return true
+			}
+			sameKeySince = n
+			sameKey.Reset(repeatLimit)
 		case <-giveUp:
 			return true
 		}
@@ -476,6 +492,7 @@ func (g *Game) readInput(in io.Reader) {
 	for {
 		n, err := in.Read(buf)
 		now := time.Now()
+		g.received.Add(int64(n))
 		for _, b := range buf[:n] {
 			if esc.isKey(b, now) {
 				g.PressedKey <- b
