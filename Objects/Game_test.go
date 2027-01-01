@@ -2,6 +2,8 @@ package Objects
 
 import (
 	"bytes"
+	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -172,5 +174,37 @@ func TestRenderFrameRedrawsWithoutClearingTheScreen(t *testing.T) {
 	}
 	if got, want := strings.Count(frame, "\033[K\r\n"), g.GameBoard.Height+1; got != want {
 		t.Fatalf("frame clears %d line endings, want %d", got, want)
+	}
+}
+
+func TestRenderFrameErasesBelowTheBoard(t *testing.T) {
+	g := newTestGame(8, 6)
+	g.renderFrame()
+
+	if frame := g.DrawBuffer.String(); !strings.HasSuffix(frame, "\r\n\033[J") {
+		t.Fatalf("frame should erase everything below the board, got ending %q", frame[max(0, len(frame)-16):])
+	}
+}
+
+func TestRenderWritesOneSynchronizedFrame(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	stdout := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = stdout }()
+
+	g := newTestGame(8, 6)
+	g.Render()
+	w.Close()
+
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(out), "\033[?2026h"+g.DrawBuffer.String()+"\033[?2026l"; got != want {
+		t.Fatalf("Render wrote %q, want %q", got, want)
 	}
 }

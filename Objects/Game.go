@@ -47,6 +47,11 @@ const (
 
 	tickDuration = 16 * time.Millisecond
 	fallInterval = 30 // ticks per gravity step (~480ms)
+
+	// Synchronized output (DEC mode 2026): the terminal shows everything
+	// between these at once. Terminals without it ignore them.
+	syncBegin = "\033[?2026h"
+	syncEnd   = "\033[?2026l"
 )
 
 func (g *Game) FillBoard(width, height int) {
@@ -90,7 +95,7 @@ func (g *Game) symbolFor(cell byte) string {
 
 func (g *Game) Render() {
 	g.renderFrame()
-	_, _ = os.Stdout.Write(g.DrawBuffer.Bytes())
+	_, _ = os.Stdout.WriteString(syncBegin + g.DrawBuffer.String() + syncEnd)
 }
 
 func (g *Game) renderFrame() {
@@ -118,6 +123,8 @@ func (g *Game) renderFrame() {
 		}
 		g.DrawBuffer.WriteString("\033[K\r\n")
 	}
+	// Erase anything a resize or a wrapped header left below the board.
+	g.DrawBuffer.WriteString("\033[J")
 }
 
 func (g *Game) Start() {
