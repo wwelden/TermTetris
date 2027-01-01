@@ -355,19 +355,22 @@ func TestQuitWorksWhileTheTerminalIsStalled(t *testing.T) {
 	for _, tt := range []struct {
 		name, keys string
 		blocked    bool
+		between    time.Duration
 	}{
-		{"q", "q", true},
-		{"Ctrl-C", "\x03", true},
-		{"q before a write blocks", "q", false},
-		{"q while suspending", "\x1aq", true},
-		{"q while suspending, before a write blocks", "\x1aq", false},
+		{"q", "q", true, 0},
+		{"Ctrl-C", "\x03", true, 0},
+		{"q before a write blocks", "q", false, 0},
+		{"q while suspending", "\x1aq", true, 200 * time.Millisecond}, // longer than Ctrl-Z discards keys
+		{"q while suspending, before a write blocks", "\x1aq", false, 200 * time.Millisecond},
+		{"q right after Ctrl-Z", "\x1aq", true, 50 * time.Millisecond},
+		{"Ctrl-C right after Ctrl-Z", "\x1a\x03", true, 50 * time.Millisecond},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			s := newSession(t, 24, "main")
 			s.stall(tt.blocked)
 			for i := range tt.keys {
-				time.Sleep(time.Duration(i) * 200 * time.Millisecond) // longer than Ctrl-Z discards keys
+				time.Sleep(time.Duration(i) * tt.between)
 				s.send(tt.keys[i : i+1])
 			}
 			s.checkExitWithin(limit)
@@ -436,6 +439,59 @@ func (s *session) fillUp() {
 	}
 }
 
+// Ctrl-Z discards the keys behind it, but not those that quit.
+func TestQuitRightAfterCtrlZ(t *testing.T) {
+	t.Parallel()
+	for _, keys := range []string{"q", "Q", "\x03", "abcq"} {
+		for _, between := range []time.Duration{0, 50 * time.Millisecond} {
+			t.Run(fmt.Sprintf("%q after %v", keys, between), func(t *testing.T) {
+				t.Parallel()
+				s := newSession(t, 24, "main")
+				s.start()
+				s.read()
+				s.waitFor("Score:", 1)
+				if between == 0 {
+					s.send("\x1a" + keys)
+				} else {
+					s.send("\x1a")
+					time.Sleep(between)
+					s.send(keys)
+				}
+				s.waitForExit()
+				if !s.cmd.ProcessState.Success() {
+					t.Errorf("the game ended with %q", s.cmd.ProcessState)
+				}
+				s.checkRestored()
+			})
+		}
+	}
+}
+
+// The score is the last thing written, after the writer has ended.
+func TestFailedLastWriteIsAnError(t *testing.T) {
+	t.Parallel()
+	s, display := newSession(t, 24, "main"), newSession(t, 24, "main")
+	s.cmd.Stdout = display.slave
+	s.start()
+	s.read()
+	// Not with read, since closing the terminal would wait for that.
+	for seen, buf := "", make([]byte, 64<<10); !strings.Contains(seen, "Score:"); {
+		n, err := display.master.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen += string(buf[:n])
+	}
+	s.send("q")
+	time.Sleep(45 * time.Millisecond) // the game waits for 100 ms without input
+	display.hangUp()
+	s.checkExitWithin(time.Second)
+	if got := s.cmd.ProcessState.ExitCode(); got != 1 {
+		t.Errorf("exit code is %d, want 1", got)
+	}
+	s.waitFor("termtetris: could not draw the game: write", 1)
+}
+
 // The writer hits the error, and Start has to report it.
 func TestFailedWriteEndsTheGameWithAnError(t *testing.T) {
 	t.Parallel()
@@ -477,6 +533,34 @@ func TestPasteThatQuitsDoesNotReachTheShell(t *testing.T) {
 		t.Errorf("%d bytes are left for the shell (%v)", n, err)
 	}
 	s.checkRestored()
+}
+
+// A paste over a slow connection can take longer than a key may be held down.
+func TestSlowPasteThatQuitsDoesNotReachTheShell(t *testing.T) {
+	t.Parallel()
+	s := newSession(t, 24, "main")
+	s.start()
+	s.read()
+	s.waitFor("Score:", 1)
+	paste := "q" + strings.Repeat("echo pasted line\n", 160_000/17) + "echo hello\n"
+	pasted := make(chan struct{})
+	go func() {
+		defer close(pasted)
+		for len(paste) > 0 {
+			n := min(2000, len(paste))
+			_, _ = s.master.WriteString(paste[:n])
+			paste = paste[n:]
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+	s.waitForExit()
+	select {
+	case <-pasted:
+	case <-time.After(time.Second):
+		t.Fatal("the game exited in the middle of the paste")
+	}
+	s.checkRestored()
+	s.checkNothingLeft()
 }
 
 // Shorter pastes fit into the terminal's buffers, so the game can be done before
@@ -596,7 +680,7 @@ func TestPipedKeys(t *testing.T) {
 			}
 			s.checkRestored()
 			s.waitFor("Final score: 0\r\n", 1)
-			if after := s.shellScreen(); after != "\r\033[KFinal score: 0\r\n" {
+			if after := s.shellScreen(); after != "Final score: 0\r\n" {
 				t.Errorf("the shell's screen shows %q, want the final score", after)
 			}
 		})
@@ -658,9 +742,15 @@ func TestSettingsChangedWhileSuspendedAreKept(t *testing.T) {
 
 // runAsJob runs the game from a shell with job control, which reports when the
 // game stops and resumes it after a line of input.
-func runAsJob(t *testing.T) *session {
-	s := newSession(t, 24, "main", "sh", "-mc",
-		`"$0"; echo "[back in the shell]"; read line; fg >/dev/null; echo "[done]"`, os.Args[0])
+func runAsJob(t *testing.T) *session { return runJob(t, `"$0"`) }
+
+func newJob(t *testing.T, job string) *session {
+	return newSession(t, 24, "main", "sh", "-mc",
+		job+`; echo "[back in the shell]"; read line; fg >/dev/null; echo "[done]"`, os.Args[0])
+}
+
+func runJob(t *testing.T, job string) *session {
+	s := newJob(t, job)
 	s.start()
 	s.read()
 	s.waitFor("Score:", 1)
@@ -711,6 +801,64 @@ func TestSuspendAndResume(t *testing.T) {
 			s.waitForExit()
 			s.checkRestored()
 		})
+	}
+}
+
+// A script that started the game stops at once, and then the shell goes on. By
+// then the game must have given the terminal back. Whether it has can depend on
+// luck, so this tries a few times.
+func TestSuspendAScriptThatStartedTheGame(t *testing.T) {
+	t.Parallel()
+	for i := range 12 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			s := runJob(t, `sh -c '"$0"; echo "[script goes on]"' "$0"`)
+			s.send("\x1a")
+			s.waitFor("[back in the shell]", 1)
+			if out := s.output(); strings.Index(out, altScreenOff) > strings.Index(out, "[back in the shell]") ||
+				!strings.Contains(out, altScreenOff) {
+				t.Error("the shell went on before the game left its screen")
+			}
+			s.checkRestored()
+			if strings.Contains(s.output(), "[script goes on]") {
+				t.Error("the script was not suspended")
+			}
+			// A key pressed in the instant before all of the game's threads have
+			// stopped still goes to the game, so press it until it arrives. That
+			// doesn't help a game that stopped after it was resumed.
+			s.waitUntil("the game to resume", func() bool {
+				s.send("\n")
+				time.Sleep(50 * time.Millisecond)
+				return strings.Count(s.output(), altScreenOn) == 2
+			})
+			s.send("q")
+			s.waitFor("[done]", 1)
+			s.waitForExit()
+			s.checkRestored()
+			if !strings.Contains(s.output(), "[script goes on]") {
+				t.Error("the script did not go on after the game")
+			}
+		})
+	}
+}
+
+// If the shell resumes the job while the game is still leaving its screen, the
+// game must not stop itself afterwards, since nobody would resume it again.
+func TestResumedBeforeItStopped(t *testing.T) {
+	t.Parallel()
+	s := newJob(t, `"$0"`)
+	s.stall(true) // so that leaving takes as long as the test wants
+	game := s.job()
+	for _, sig := range []syscall.Signal{unix.SIGTSTP, unix.SIGCONT} {
+		_ = unix.Kill(game, sig)
+		time.Sleep(50 * time.Millisecond)
+	}
+	s.read()
+	s.waitFor(altScreenOn, 2)
+	s.send("q")
+	s.waitFor("Final score:", 1)
+	if out, _, _ := strings.Cut(s.output(), "Final score:"); strings.Contains(out, "[back in the shell]") {
+		t.Error("the game stopped after it had been resumed")
 	}
 }
 

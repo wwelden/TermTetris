@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -22,10 +24,11 @@ func (t *terminal) startSignals() {
 	t.neverSuspend = suspendIgnored()
 	// A background process gets SIGTTIN for reading the keyboard. Its default
 	// action would stop the game again before it could handle a fatal signal.
-	signal.Notify(t.cont, unix.SIGCONT, unix.SIGTTIN)
+	signal.Notify(make(chan os.Signal), unix.SIGTTIN)
+	signal.Notify(t.cont, unix.SIGCONT)
 	t.catchSignals()
-	for !inForeground() {
-		t.stopProcess()
+	for !soonInForeground() {
+		t.stopProcess(false)
 	}
 }
 
@@ -49,19 +52,34 @@ func (t *terminal) watchSignals() {
 		select {
 		case sig := <-t.sigs:
 			t.dieIfFatal(sig)
-			t.untilFatal(func() { t.leave(suspended, "") })
-			t.stopProcess()
+			t.untilFatal(func() { _ = t.leave(suspended, "") })
+			t.stopProcess(t.wholeJob.Swap(false))
 		case <-t.cont: // for example after SIGSTOP, which can't be caught
 		}
-		for !inForeground() { // resumed with bg
-			t.stopProcess()
+		for !soonInForeground() { // resumed with bg
+			t.stopProcess(false)
 		}
+	}
+}
+
+// suspendJob does what Ctrl-Z does outside raw mode: it suspends everything
+// the shell runs as this job, such as a script that started the game. The rest
+// is stopped only after the game gave the terminal back, because the shell goes
+// on as soon as the script has stopped.
+func (t *terminal) suspendJob() {
+	if t.neverSuspend {
+		return
+	}
+	t.wholeJob.Store(true)
+	select {
+	case t.sigs <- unix.SIGTSTP:
+	default: // others are waiting already
 	}
 }
 
 func (t *terminal) dieIfFatal(sig os.Signal) {
 	if sig != unix.SIGTSTP {
-		t.leaveForGood(stalledOutput, "")
+		_ = t.leaveForGood(stalledOutput, "")
 		die(sig)
 	}
 }
@@ -92,10 +110,12 @@ func (t *terminal) untilFatal(f func()) {
 	}
 }
 
-// stopProcess stops the game until it is resumed. Fatal signals have their
-// default action meanwhile, so that they work even if the game is resumed in
-// the background, where it only stops again.
-func (t *terminal) stopProcess() {
+// stopProcess stops the game until it is resumed, and the rest of its job too
+// if wholeJob is set. It does nothing if the job was resumed already, since
+// nobody would resume it again. Fatal signals have their default action
+// meanwhile, so that they work even if the game is resumed in the background,
+// where it only stops again.
+func (t *terminal) stopProcess(wholeJob bool) {
 	signal.Stop(t.sigs)
 	defer t.catchSignals()
 	for len(t.sigs) > 0 {
@@ -103,12 +123,19 @@ func (t *terminal) stopProcess() {
 	}
 	select {
 	case <-t.cont:
+		return
 	default:
 	}
+	pid := unix.Getpid()
+	if wholeJob {
+		pid = 0
+	}
 	// Go keeps SIGTSTP's handler once it was caught, so that signal would no
-	// longer stop the process. SIGSTOP would, but also where no shell could
-	// resume it. The system ignores SIGTTOU there.
-	_ = unix.Kill(unix.Getpid(), unix.SIGTTOU)
+	// longer stop the game. It would stop the others, and the shell could then
+	// resume the job, or lose keys to the game, before the game has stopped
+	// itself. SIGSTOP would stop all, but also where no shell could resume
+	// them. The system ignores SIGTTOU there.
+	_ = unix.Kill(pid, unix.SIGTTOU)
 	select {
 	case <-t.cont:
 	case <-time.After(200 * time.Millisecond): // it was ignored
@@ -140,21 +167,43 @@ func die(sig os.Signal) {
 	os.Exit(1)
 }
 
-// suspendJob does what Ctrl-Z does outside raw mode: it suspends everything
-// the shell runs as this job, such as a script that started the game.
-func suspendJob() {
-	_ = unix.Kill(0, unix.SIGTSTP)
-}
-
 // suspendIgnored reports whether the game was started with SIGTSTP ignored, as
 // by a script that must not be suspended. Stopping only the game would hang it.
-// Go can't tell, but Linux lists the ignored signals as a hexadecimal mask.
+// Go can't tell, but Linux lists the ignored signals in a file, and ps does
+// elsewhere.
 func suspendIgnored() bool {
-	status, _ := os.ReadFile("/proc/self/status")
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return suspendIgnoredByPs()
+	}
 	_, rest, _ := bytes.Cut(status, []byte("\nSigIgn:"))
-	var ignored uint64
-	_, _ = fmt.Sscanf(string(rest), "%x", &ignored)
-	return ignored&(1<<(uint(unix.SIGTSTP)-1)) != 0
+	mask, _, _ := bytes.Cut(rest, []byte("\n"))
+	return hasSuspend(mask)
+}
+
+func suspendIgnoredByPs() bool {
+	mask, _ := exec.Command("ps", "-o", "sigignore=", "-p", strconv.Itoa(os.Getpid())).Output()
+	return hasSuspend(mask)
+}
+
+// hasSuspend reports whether SIGTSTP is in a hexadecimal mask of signals. The
+// low 32 bits are enough for it, and some systems print more than 64.
+func hasSuspend(mask []byte) bool {
+	mask = bytes.TrimSpace(mask)
+	signals, err := strconv.ParseUint(string(mask[max(0, len(mask)-8):]), 16, 32)
+	return err == nil && signals&(1<<(uint(unix.SIGTSTP)-1)) != 0
+}
+
+// soonInForeground is inForeground for a process that was just started or
+// resumed. Some shells only then put it in the foreground.
+func soonInForeground() bool {
+	for range 10 {
+		if inForeground() {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
 }
 
 // inForeground reports whether the game may change the terminal. The system

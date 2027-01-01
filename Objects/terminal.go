@@ -51,7 +51,10 @@ type terminal struct {
 	sigs chan os.Signal // signals that kill or suspend the game
 	cont chan os.Signal // the game was resumed or is in the background
 
-	neverSuspend bool // whoever started the game can't be suspended
+	neverSuspend bool        // whoever started the game can't be suspended
+	wholeJob     atomic.Bool // the next suspend is for everything in the job
+
+	handedOver bool // the shell got its settings back when the game was suspended
 }
 
 // open remembers the terminal's settings and changes them for the game. It
@@ -91,7 +94,7 @@ func (t *terminal) enter() {
 			t.err = err
 			return
 		}
-		if t.state == suspended { // they can have changed meanwhile
+		if t.state == suspended && t.handedOver { // they can have changed meanwhile
 			t.saved.Store(previous)
 		}
 	}
@@ -106,11 +109,11 @@ func (t *terminal) enter() {
 // leave gives the terminal back to the shell and prints result there. Nothing
 // is drawn afterwards until enter, and never again if next is closed. Calling
 // it twice is safe.
-func (t *terminal) leave(next screenState, result string) {
+func (t *terminal) leave(next screenState, result string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.state == closed {
-		return
+		return nil
 	}
 	restore := t.state != suspended
 	if restore && next == closed {
@@ -118,42 +121,47 @@ func (t *terminal) leave(next screenState, result string) {
 		t.restoreSettings()
 	}
 	if t.state == playing {
-		result = syncEnd + wrapOn + showCursor + altScreenOff + result
+		// The erase is for terminals without an alternate screen, where the
+		// cursor is still on the frame's last line. On the shell's screen it
+		// could erase what was printed before the game.
+		result = syncEnd + wrapOn + showCursor + "\r\033[K" + altScreenOff + result
 	}
-	_, _ = io.WriteString(t.out, result)
+	_, err := io.WriteString(t.out, result)
 	if restore && next == suspended {
 		// Settings last, so that q still works while the output is stuck.
-		t.restoreSettings()
+		t.handedOver = t.restoreSettings()
 	}
 	t.state = next
+	return err
 }
 
 // leaveForGood is leave for a process that is about to end. If a write to a
 // stalled terminal holds it up for longer than wait, it only restores the
 // settings.
-func (t *terminal) leaveForGood(wait time.Duration, result string) {
-	done := make(chan struct{})
-	go func() {
-		t.leave(closed, result)
-		close(done)
-	}()
+func (t *terminal) leaveForGood(wait time.Duration, result string) error {
+	left := make(chan error, 1)
+	go func() { left <- t.leave(closed, result) }()
 	select {
-	case <-done:
+	case err := <-left:
+		return err
 	case <-time.After(wait):
 		t.restoreSettings()
+		return nil
 	}
 }
 
 // restoreSettings puts back the settings and discards unread input, so the
-// shell doesn't get it. A background process must leave both to the shell.
-func (t *terminal) restoreSettings() {
+// shell doesn't get it. A background process must leave both to the shell, and
+// then it returns false.
+func (t *terminal) restoreSettings() bool {
 	saved := t.saved.Load()
 	if saved == nil || !inForeground() {
-		return
+		return false
 	}
 	fd := int(os.Stdin.Fd())
 	_ = term.Restore(fd, saved)
 	discardUnread(fd)
+	return true
 }
 
 // write draws on the game's screen, or does nothing while the shell has it.

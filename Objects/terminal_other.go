@@ -16,11 +16,11 @@ func (t *terminal) startSignals() {
 func (t *terminal) watchSignals() {
 	go t.enter()
 	<-t.sigs
-	t.leaveForGood(stalledOutput, "")
+	_ = t.leaveForGood(stalledOutput, "")
 	os.Exit(1)
 }
 
-func suspendJob() {} // no job control
+func (t *terminal) suspendJob() {} // no job control
 
 func inForeground() bool { return true }
 

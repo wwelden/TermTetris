@@ -64,7 +64,8 @@ const (
 
 	exitTimeout  = 2 * time.Second        // how long quitting waits for the terminal to take output
 	inputQuiet   = 100 * time.Millisecond // a gap this long ends a paste
-	discardLimit = 3 * time.Second        // for a key that is never released
+	repeatLimit  = 3 * time.Second        // for a key that is never released
+	discardLimit = time.Minute            // for input that never ends
 
 	// Synchronized output (DEC mode 2026): the terminal shows everything
 	// between these at once. Terminals without it ignore them.
@@ -326,7 +327,7 @@ func (g *Game) renderFrame() {
 }
 
 // Start plays one game. Standard output must be a terminal.
-func (g *Game) Start() error {
+func (g *Game) Start() (err error) {
 	g.Score = 0
 	g.isRunning = true
 	g.PressedKey = make(chan byte, keyQueueSize)
@@ -342,7 +343,11 @@ func (g *Game) Start() error {
 
 	// Deferred so that it also runs when the game panics.
 	wait, result := stalledOutput, ""
-	defer func() { g.tty.leaveForGood(wait, result) }()
+	defer func() {
+		if leaveErr := g.tty.leaveForGood(wait, result); leaveErr != nil && err == nil {
+			err = drawError(leaveErr)
+		}
+	}()
 	if err := g.tty.open(os.Stdout); err != nil {
 		return fmt.Errorf("could not set up the terminal: %w", err)
 	}
@@ -363,16 +368,23 @@ func (g *Game) Start() error {
 		}
 	}()
 	if g.drawErr != nil {
-		return fmt.Errorf("could not draw the game: %w", g.drawErr)
+		return drawError(g.drawErr)
 	}
 	wait, result = max(time.Until(deadline), stalledOutput), g.result()
 	return nil
 }
 
+func drawError(err error) error {
+	return fmt.Errorf("could not draw the game: %w", err)
+}
+
 // discardInput drops key presses and pasted text until no more arrives, so
 // that the rest doesn't go to the shell. Given the channel that writeOutput
 // closes, it also goes on until then, and returns false if that takes too long.
+// Without it the game isn't over yet, so a quit key still works and ends the
+// discarding.
 func (g *Game) discardInput(written <-chan struct{}) bool {
+	playing := written == nil
 	keyboard := g.tty.hasKeyboard() // the shell gets nothing from a pipe
 	var quiet <-chan time.Time
 	if keyboard {
@@ -380,12 +392,26 @@ func (g *Game) discardInput(written <-chan struct{}) bool {
 	}
 	keys := g.PressedKey
 	stalled, giveUp := time.After(exitTimeout), time.After(discardLimit)
+	// A paste has different characters, unlike a key that is held down.
+	var last byte
+	sameKey := time.NewTimer(repeatLimit)
+	defer sameKey.Stop()
 	for quiet != nil || written != nil {
 		select {
-		case _, ok := <-keys:
+		case k, ok := <-keys:
 			if !ok {
 				keys, quiet = nil, nil
-			} else if keyboard {
+				continue
+			}
+			if playing && isQuit(k) {
+				g.Stop()
+				return true
+			}
+			if k != last {
+				last = k
+				sameKey.Reset(repeatLimit)
+			}
+			if keyboard {
 				quiet = time.After(inputQuiet)
 			}
 		case <-quiet:
@@ -396,6 +422,8 @@ func (g *Game) discardInput(written <-chan struct{}) bool {
 			if written != nil {
 				return false
 			}
+		case <-sameKey.C:
+			return true
 		case <-giveUp:
 			return true
 		}
@@ -405,11 +433,14 @@ func (g *Game) discardInput(written <-chan struct{}) bool {
 
 // suspend handles Ctrl-Z. Piped input has no Ctrl-Z key.
 func (g *Game) suspend() {
-	if g.tty.hasKeyboard() {
-		g.discardInput(nil)
+	if !g.tty.hasKeyboard() {
+		return
+	}
+	g.discardInput(nil)
+	if g.isRunning {
 		// Nothing falls between here and the stop, where nobody would see it.
 		g.lastFall = time.Now()
-		suspendJob()
+		g.tty.suspendJob()
 	}
 }
 
@@ -417,7 +448,6 @@ func (g *Game) suspend() {
 // game doesn't wait at the end, so this is where the final board can be seen.
 func (g *Game) result() string {
 	var out strings.Builder
-	out.WriteString("\r\033[K") // for terminals without an alternate screen
 	if g.gameOver {
 		if !g.tty.hasKeyboard() {
 			for _, row := range g.GameBoard.Brd {
@@ -534,10 +564,16 @@ func (g *Game) handleInput() {
 	}
 }
 
+func isQuit(k byte) bool {
+	return k == 'q' || k == 'Q' || k == 3 // Ctrl-C
+}
+
 func (g *Game) applyKey(k byte) {
-	switch k {
-	case 'q', 'Q', 3: // q or Ctrl-C
+	if isQuit(k) {
 		g.Stop()
+		return
+	}
+	switch k {
 	case 26: // Ctrl-Z
 		g.suspend()
 	case 'a', 'A':

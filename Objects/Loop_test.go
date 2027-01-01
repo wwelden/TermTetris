@@ -333,6 +333,56 @@ func TestCtrlZPassesTheEscapeFilter(t *testing.T) {
 	}
 }
 
+// Everything that arrives while the game ends is discarded, or the shell would
+// get it. But neither a key that is held down nor endless input may keep the
+// game open forever.
+func TestDiscardInput(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		chunks   int
+		chunk    string
+		min, max time.Duration
+	}{
+		{"nothing", 0, "", inputQuiet, inputQuiet},
+		{"slow paste", 400, strings.Repeat("echo pasted line\n", 10), 20*time.Second - 50*time.Millisecond, 20*time.Second + inputQuiet},
+		{"held key", 1_000_000, "s", repeatLimit, repeatLimit + inputQuiet},
+		{"endless input", 1_000_000, "ab", discardLimit, discardLimit},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := newTestGame(12, 22)
+				g.tty.saved.Store(new(term.State)) // there is a keyboard
+				over := make(chan struct{})
+				go func() {
+					for range tt.chunks {
+						for _, k := range []byte(tt.chunk) {
+							select {
+							case g.PressedKey <- k:
+							case <-over:
+								return
+							}
+						}
+						select {
+						case <-time.After(50 * time.Millisecond):
+						case <-over:
+							return
+						}
+					}
+				}()
+				close(g.written)
+				start := time.Now()
+				if !g.discardInput(g.written) {
+					t.Error("the terminal counts as stalled")
+				}
+				if took := time.Since(start); took < tt.min || took > tt.max {
+					t.Errorf("discarding took %v, want %v to %v", took, tt.min, tt.max)
+				}
+				close(over)
+			})
+		})
+	}
+}
+
 // Issue #15: bytes inside an escape sequence are not key presses, and the key
 // after the sequence still works.
 func TestSpecialKeysDoNothing(t *testing.T) {
@@ -464,8 +514,8 @@ func TestOutputEndsWithLastFrameAndScore(t *testing.T) {
 
 	side := WallCellSymbol + strings.Repeat(EmptyCellSymbol, 6) + WallCellSymbol + "\n"
 	want := altScreenOn + "\033[2J\033[H\033[?25l" + syncBegin + g.DrawBuffer.String() + syncEnd +
-		syncEnd + wrapOn + "\033[?25h" + altScreenOff +
-		"\r\033[K" + strings.Repeat(side, 5) + strings.Repeat(WallCellSymbol, 8) + "\n" + // nobody can press q here
+		syncEnd + wrapOn + "\033[?25h" + "\r\033[K" + altScreenOff +
+		strings.Repeat(side, 5) + strings.Repeat(WallCellSymbol, 8) + "\n" + // nobody can press q here
 		"Game Over!  Final score: 300\n"
 	if out.String() != want {
 		t.Errorf("wrote %q, want %q", out.String(), want)
@@ -473,7 +523,8 @@ func TestOutputEndsWithLastFrameAndScore(t *testing.T) {
 }
 
 // The score and the prompt follow what was on the shell's screen before the
-// game, whatever size the window has and whatever the last frame showed.
+// game, even on the same line, whatever size the window has and whatever the
+// last frame showed.
 func TestExitOutputLandsOnTheShellsScreen(t *testing.T) {
 	for _, size := range [][2]int{{80, 30}, {80, 24}, {80, 23}, {24, 23}, {80, 20}, {24, 5}} {
 		width, height := size[0], size[1]
@@ -490,12 +541,22 @@ func TestExitOutputLandsOnTheShellsScreen(t *testing.T) {
 			g.gameOver = false // so that the board isn't printed, as if q was pressed
 			g.tty.leave(closed, g.result())
 
+			for start, line := range map[string]string{"": "Final score: 0", "BEFORE": "BEFOREFinal score: 0"} {
+				s := newScreen(width, height, " ")
+				s.write(t, "$ ls\r\nmain.go\r\n$ ./tt\r\n"+start+out.String()+"$ ")
+				want := []string{"$ ls", "main.go", "$ ./tt", line, "$"}
+				if lines := s.lines(); !slices.Equal(lines[:len(want)], want) || s.scrolled != 0 {
+					t.Errorf("%dx%d, game over %v: screen scrolled %d rows and shows\n%s\nwant it to start with\n%s", width, height, gameOver,
+						s.scrolled, strings.Join(lines, "\n"), strings.Join(want, "\n"))
+				}
+			}
+
+			// Without an alternate screen the score is on a line of its own,
+			// below the frame or on its last line.
 			s := newScreen(width, height, " ")
-			s.write(t, "$ ls\r\nmain.go\r\n$ ./tt\r\n"+out.String()+"$ ")
-			want := []string{"$ ls", "main.go", "$ ./tt", "Final score: 0", "$"}
-			if lines := s.lines(); !slices.Equal(lines[:len(want)], want) || s.scrolled != 0 {
-				t.Errorf("%dx%d, game over %v: screen scrolled %d rows and shows\n%s\nwant it to start with\n%s", width, height, gameOver,
-					s.scrolled, strings.Join(lines, "\n"), strings.Join(want, "\n"))
+			s.write(t, strings.NewReplacer(altScreenOn, "", altScreenOff, "").Replace(out.String())+"$ ")
+			if lines := s.lines(); !slices.Contains(lines, "Final score: 0") || !slices.Contains(lines, "$") {
+				t.Errorf("%dx%d, game over %v, no alternate screen: screen shows\n%s", width, height, gameOver, strings.Join(lines, "\n"))
 			}
 		}
 	}
