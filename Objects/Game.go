@@ -234,13 +234,13 @@ func (g *Game) tryRotate() {
 		return
 	}
 	rotated := g.ActivePiece.Shape().Rotate()
-	kicks := []int{0, -1, 1, -2, 2}
-	if len(rotated.Blocks[0]) > 3 {
-		// A vertical I against the right wall has to shift 3 left to lie flat.
-		// Narrower pieces never need it: -3 would move them clear of where they were.
-		kicks = append(kicks, -3)
-	}
-	for _, dx := range kicks {
+	oldWidth, newWidth := g.ActivePiece.Width(), len(rotated.Blocks[0])
+	for _, dx := range []int{0, -1, 1, -2, 2, -3, 3} {
+		// Only kick to where the piece still overlaps its old columns, so it
+		// can reach away from a wall but never jump over settled blocks.
+		if dx <= -newWidth || dx >= oldWidth {
+			continue
+		}
 		newPos := Position{X: g.ActivePiece.Position.X + dx, Y: g.ActivePiece.Position.Y}
 		if g.fits(rotated, newPos) {
 			g.ActivePiece.SetShape(rotated)

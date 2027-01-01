@@ -54,23 +54,36 @@ func TestGameRunsWithoutInputAndQuitsOnKey(t *testing.T) {
 	timedOut := time.AfterFunc(10*time.Second, func() { cmd.Process.Kill() })
 	defer timedOut.Stop()
 
+	// Gravity moves the piece every fallInterval frames, so this covers one fall.
+	const silentFrames = fallInterval + 10
 	frames := 0
+	var first, current string
 	sc := bufio.NewScanner(stdout)
 	for sc.Scan() {
-		if strings.Contains(sc.Text(), "Score:") {
-			frames++
-			if frames == 5 {
-				if _, err := stdin.Write([]byte("q")); err != nil {
-					t.Fatal(err)
-				}
+		if !strings.Contains(sc.Text(), "Score:") {
+			current += sc.Text() + "\n"
+			continue
+		}
+		// A header starts a new frame, so current holds the previous one.
+		if frames == 1 {
+			first = current
+		}
+		if frames == silentFrames {
+			if current == first {
+				t.Error("piece did not fall while no key was pressed")
+			}
+			if _, err := stdin.Write([]byte("q")); err != nil {
+				t.Fatal(err)
 			}
 		}
+		current = ""
+		frames++
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("game froze or ignored q: %d frames drawn, %v", frames, err)
 	}
-	if frames < 5 {
-		t.Fatalf("game drew %d frames before exiting, want at least 5 without input", frames)
+	if frames <= silentFrames {
+		t.Fatalf("game exited by itself after %d frames", frames)
 	}
 }
 
@@ -145,6 +158,7 @@ func TestRotateKey(t *testing.T) {
 		{"tall I two from right wall", tallI, 8, nil, 7},
 		{"tall I one from right wall", tallI, 9, nil, 7},
 		{"tall I at right wall", tallI, 10, nil, 7},
+		{"flat I kicks three right", flatI, 5, []Position{{5, 5}, {6, 5}, {7, 5}}, 8},
 		{"kick right off a block", Shape2, 5, []Position{{5, 4}}, 6},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -176,9 +190,10 @@ func TestBlockedRotationLeavesPieceAlone(t *testing.T) {
 		blocks []Position
 	}{
 		{"floor", Shape9, Position{5, 10}, nil},
-		{"narrow shaft", Shape9.Rotate(), Position{5, 3}, []Position{{3, 3}, {4, 3}, {6, 3}, {7, 3}}},
-		// Three to the left is free, but that kick is only for the I.
-		{"no 3-wide kick for a T", Shape2.Rotate(), Position{9, 3}, []Position{{8, 3}, {9, 3}}},
+		// The rest have room beyond the blocks, but only by jumping over them.
+		{"tall I in a shaft", Shape9.Rotate(), Position{5, 3}, []Position{{4, 3}, {6, 3}}},
+		{"flat I over a stack", Shape9, Position{5, 3}, []Position{{4, 4}, {5, 4}, {6, 4}, {7, 4}, {8, 4}}},
+		{"tall T beside blocks", Shape2.Rotate(), Position{9, 3}, []Position{{8, 3}, {9, 3}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newTestGame(12, 12)
