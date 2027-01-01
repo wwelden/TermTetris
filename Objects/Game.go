@@ -346,6 +346,10 @@ func (g *Game) Start() {
 
 	g.spawnNext()
 	g.loop()
+	go func() { // keep taking input, or what is left unread goes to the shell
+		for range g.PressedKey {
+		}
+	}()
 
 	g.Render()
 }
@@ -404,7 +408,8 @@ type escapeFilter struct {
 const (
 	plainKeys  = iota
 	afterEsc   // ESC, which a single byte or a sequence follows
-	inSequence // ESC [ or ESC O, up to the letter that ends it
+	inSequence // ESC [, up to the letter that ends it
+	afterEscO  // ESC O, likewise
 )
 
 func (f *escapeFilter) isKey(b byte, now time.Time) bool {
@@ -412,7 +417,7 @@ func (f *escapeFilter) isKey(b byte, now time.Time) bool {
 	// After a longer gap, the ESC was the Esc key itself (or ESC [ was Alt+[)
 	// and this is a new key press.
 	timeout := escTimeout
-	if f.state == inSequence {
+	if f.state == inSequence || f.state == afterEscO {
 		timeout = sequenceTimeout
 	}
 	if now.Sub(f.lastByte) > timeout {
@@ -429,10 +434,12 @@ func (f *escapeFilter) isKey(b byte, now time.Time) bool {
 	case b < ' ': // Ctrl-C and the like are never part of a sequence
 		f.state = plainKeys
 		return true
-	case b == '[', // can come twice: F1 on the Linux console is ESC [ [ A
-		f.state == afterEsc && b == 'O',
-		f.state == inSequence && b < '@' && b != '$': // parameters such as 1;5; rxvt ends some keys with $
+	case f.state == afterEsc && b == 'O':
+		f.state = afterEscO
+	case f.state != afterEscO && b == '[': // can come twice: F1 on the Linux console is ESC [ [ A
 		f.state = inSequence
+	case f.state != afterEsc && b < '@' && b != '$': // parameters such as 1;5; rxvt ends some keys with $
+		// still in the sequence
 	default:
 		f.state = plainKeys
 	}

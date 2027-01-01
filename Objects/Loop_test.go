@@ -12,6 +12,28 @@ import (
 	"time"
 )
 
+// TestMain puts a pipe between the tests and stdout. Render asks stdout for the
+// window size, so the tests would otherwise depend on the terminal they run in.
+func TestMain(m *testing.M) {
+	if os.Getenv("TERMTETRIS_TEST_CHILD") == "1" { // stdout is a pipe already
+		os.Exit(m.Run())
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		panic(err)
+	}
+	stdout, copied := os.Stdout, make(chan struct{})
+	os.Stdout = w
+	go func() {
+		defer close(copied)
+		io.Copy(stdout, r)
+	}()
+	code := m.Run()
+	w.Close()
+	<-copied
+	os.Exit(code)
+}
+
 var single = Shape{Blocks: [][]string{{"X"}}}
 
 // play runs the real input reader, loop and output writer against the given
@@ -81,7 +103,8 @@ func TestBurstOfInputKeepsEveryKey(t *testing.T) {
 }
 
 // Issue #12: q must work while the terminal is not taking output. This runs the
-// real Start with stdout already full, so the first write blocks.
+// real Start with stdout already full, so the first write blocks. Until the game
+// exits it reads the input after q too, which the shell would get otherwise.
 func TestQuitWhileOutputIsStalled(t *testing.T) {
 	t.Parallel() // only alongside tests that leave os.Stdin and os.Stdout alone
 	stdinR, stdinW, err := os.Pipe()
@@ -106,6 +129,11 @@ func TestQuitWhileOutputIsStalled(t *testing.T) {
 		newTestGame(12, 22).Start()
 	}()
 	stdinW.WriteString(strings.Repeat("a", 20) + "q")
+	// More than the pipe and the key queue hold, so the game has to read it.
+	stdinW.SetWriteDeadline(time.Now().Add(exitTimeout))
+	if _, err := stdinW.Write(make([]byte, 1<<17)); err != nil {
+		t.Errorf("input after q was left unread: %v", err)
+	}
 	select {
 	case <-done:
 	case <-time.After(exitTimeout + 2*time.Second):
@@ -228,6 +256,7 @@ func TestSpecialKeysDoNothing(t *testing.T) {
 		"keypad 1, application mode":  "\x1bOq",
 		"keypad 3, application mode":  "\x1bOs",
 		"F1 on the Linux console":     "\x1b[[A",
+		"F12 in PuTTY's VT100 mode":   "\x1bO[",
 		"F5":                          "\x1b[15~",
 		"Alt+q":                       "\x1bq",
 		"Alt+a":                       "\x1ba",
@@ -257,10 +286,10 @@ func TestKeysWorkRightAfterEscapeSequence(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newTestGame(12, 22)
 		place(g, single, 5, 5)
-		if ran := play(g, keyboard(t, "\x1b[1;5Da\x1bOqa\x1b[3$a\x1b[3\x03"), io.Discard); ran > 10*tickDuration {
+		if ran := play(g, keyboard(t, "\x1b[1;5Da\x1bOqa\x1b[3$a\x1bO[d\x1b[[Ad\x1b[3\x03"), io.Discard); ran > 10*tickDuration {
 			t.Errorf("Ctrl-C inside a sequence did not quit: game ran for %v", ran)
 		}
-		if want := (Position{2, 5}); g.ActivePiece.Position != want {
+		if want := (Position{4, 5}); g.ActivePiece.Position != want {
 			t.Errorf("piece is at %v, want %v", g.ActivePiece.Position, want)
 		}
 	})
