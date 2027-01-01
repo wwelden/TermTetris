@@ -460,6 +460,7 @@ func TestSuspendAndResume(t *testing.T) {
 		suspend func(*session)
 	}{
 		{"Ctrl-Z", func(s *session) { s.send("\x1a") }},
+		{"Ctrl-Z in a paste", func(s *session) { s.send("\x1a" + strings.Repeat("pasted line\n", 5_000)) }},
 		{"SIGTSTP", func(s *session) { _ = unix.Kill(s.job(), unix.SIGTSTP) }},
 	}
 	for _, tt := range tests {
@@ -502,6 +503,8 @@ func TestKillWhileStopped(t *testing.T) {
 				stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", game))
 				return errors.Is(err, os.ErrNotExist) || bytes.Contains(stat, []byte(") Z "))
 			})
+			s.waitFor(altScreenOff, 1)
+			s.waitFor(showCursor, 1)
 		})
 	}
 }

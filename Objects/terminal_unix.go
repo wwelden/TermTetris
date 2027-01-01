@@ -66,19 +66,27 @@ func (t *terminal) dieIfFatal(sig os.Signal) {
 }
 
 // untilFatal waits for f, which a stalled terminal can block, but still lets a
-// fatal signal end the game.
+// fatal signal end the game. A suspend has to wait until f is done.
 func (t *terminal) untilFatal(f func()) {
 	done := make(chan struct{})
 	go func() {
 		f()
 		close(done)
 	}()
+	suspend := false
 	for {
 		select {
 		case <-done:
+			if suspend {
+				select {
+				case t.sigs <- unix.SIGTSTP:
+				default: // others are waiting already
+				}
+			}
 			return
 		case sig := <-t.sigs:
 			t.dieIfFatal(sig)
+			suspend = true
 		}
 	}
 }
@@ -90,9 +98,7 @@ func (t *terminal) stopProcess() {
 	signal.Stop(t.sigs)
 	defer t.catchSignals()
 	for len(t.sigs) > 0 {
-		if sig := <-t.sigs; sig != unix.SIGTSTP {
-			die(sig)
-		}
+		t.dieIfFatal(<-t.sigs)
 	}
 	select {
 	case <-t.cont:
