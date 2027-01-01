@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func newTestGame(w, h int) *Game {
@@ -206,5 +208,144 @@ func TestRenderWritesOneSynchronizedFrame(t *testing.T) {
 	}
 	if got, want := string(out), "\033[?2026h"+g.DrawBuffer.String()+"\033[?2026l"; got != want {
 		t.Fatalf("Render wrote %q, want %q", got, want)
+	}
+}
+
+// screen models a terminal that, like Vim's and Neovim's, keeps the cursor on
+// the last column after filling it and erases that column on ESC[K.
+type screen struct {
+	width    int
+	cells    [][]string
+	row, col int
+	wrap     bool // the last column was just filled; the next character wraps
+	erased   int  // visible characters erased so far
+}
+
+func newScreen(width, height int, fill string) *screen {
+	s := &screen{width: width, cells: make([][]string, height)}
+	for i := range s.cells {
+		s.cells[i] = slices.Repeat([]string{fill}, width)
+	}
+	return s
+}
+
+func (s *screen) erase(row, from int) {
+	if s.cells[row][from] == "" { // half a symbol cannot stay
+		from--
+	}
+	for i := from; i < s.width; i++ {
+		if s.cells[row][i] != " " {
+			s.erased++
+		}
+		s.cells[row][i] = " "
+	}
+}
+
+func (s *screen) put(r rune) {
+	w := 1
+	if r >= 0x2B1B { // the board's square symbols
+		w = 2
+	}
+	if s.wrap || s.col+w > s.width {
+		s.row, s.col, s.wrap = s.row+1, 0, false
+	}
+	s.cells[s.row][s.col] = string(r)
+	if w == 2 {
+		s.cells[s.row][s.col+1] = "" // right half
+	}
+	s.col += w
+	if s.col == s.width {
+		s.col, s.wrap = s.width-1, true
+	}
+}
+
+func (s *screen) write(t *testing.T, out string) {
+	t.Helper()
+	for out != "" {
+		if rest, ok := strings.CutPrefix(out, "\033[H"); ok {
+			s.row, s.col, s.wrap, out = 0, 0, false, rest
+		} else if rest, ok := strings.CutPrefix(out, "\033[K"); ok {
+			s.erase(s.row, s.col)
+			out = rest
+		} else if rest, ok := strings.CutPrefix(out, "\033[J"); ok {
+			s.erase(s.row, s.col)
+			for row := s.row + 1; row < len(s.cells); row++ {
+				s.erase(row, 0)
+			}
+			out = rest
+		} else if rest, ok := strings.CutPrefix(out, "\r\n"); ok {
+			s.row, s.col, s.wrap, out = s.row+1, 0, false, rest
+		} else if out[0] < ' ' {
+			t.Fatalf("screen does not model %q", out[:min(len(out), 8)])
+		} else {
+			r, size := utf8.DecodeRuneInString(out)
+			s.put(r)
+			out = out[size:]
+		}
+	}
+}
+
+func (s *screen) lines() []string {
+	lines := make([]string, len(s.cells))
+	for i, row := range s.cells {
+		lines[i] = strings.TrimRight(strings.Join(row, ""), " ")
+	}
+	return lines
+}
+
+func TestRenderFrameKeepsLinesThatFitTheTerminalExactly(t *testing.T) {
+	const wall = WallCellSymbol
+	side := wall + strings.Repeat(" ", 20) + wall
+	tests := []struct {
+		name         string
+		width, score int
+		row          int
+		want         string
+	}{
+		{"side walls", 24, 0, 3, side},
+		{"floor", 24, 0, 24, strings.Repeat(wall, 12)},
+		{"header", 67, 0, 0, "TermTetris  —  Score: 0   (a/d move, s soft-drop, w rotate, q quit)"},
+		{"header with a longer score", 70, 1200, 0, "TermTetris  —  Score: 1200   (a/d move, s soft-drop, w rotate, q quit)"},
+		{"header wrapped onto two full rows", 35, 1200, 1, "ove, s soft-drop, w rotate, q quit)"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newTestGame(12, 22)
+			g.Score, g.termWidth = tt.score, tt.width
+			g.renderFrame()
+
+			s := newScreen(tt.width, 60, " ")
+			s.write(t, g.DrawBuffer.String())
+			if got := s.lines()[tt.row]; got != tt.want {
+				t.Errorf("row %d shows %q, want %q", tt.row, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRenderFrameErasesOnlyLeftoversAtAnyWidth(t *testing.T) {
+	for _, score := range []int{0, 100, 1200, 98700} {
+		for width := 24; width <= 80; width++ {
+			g := newTestGame(12, 22)
+			g.Score, g.termWidth = score, width
+			g.renderFrame()
+			frame := g.DrawBuffer.String()
+
+			want := newScreen(width, 60, " ")
+			want.write(t, strings.ReplaceAll(frame, "\033[K", ""))
+
+			got := newScreen(width, 60, "x")
+			got.write(t, frame)
+			if !slices.Equal(got.lines(), want.lines()) {
+				t.Errorf("width %d, score %d: screen shows\n%s\nwant\n%s", width, score,
+					strings.Join(got.lines(), "\n"), strings.Join(want.lines(), "\n"))
+			}
+
+			got.erased = 0
+			got.write(t, frame)
+			if got.erased != 0 {
+				t.Errorf("width %d, score %d: redrawing erased %d visible characters", width, score, got.erased)
+			}
+		}
 	}
 }

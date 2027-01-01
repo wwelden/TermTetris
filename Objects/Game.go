@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"os"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/term"
 )
@@ -22,6 +23,7 @@ type Game struct {
 	fallEvery  int
 	tickCount  int
 	prevTermSt *term.State
+	termWidth  int // columns, 0 if unknown
 }
 
 const (
@@ -94,14 +96,29 @@ func (g *Game) symbolFor(cell byte) string {
 }
 
 func (g *Game) Render() {
+	// Read every frame, so a resize is picked up by the next one.
+	g.termWidth, _, _ = term.GetSize(int(os.Stdout.Fd()))
 	g.renderFrame()
 	_, _ = os.Stdout.WriteString(syncBegin + g.DrawBuffer.String() + syncEnd)
+}
+
+// endLine erases what is left of a line after its text, which is width columns
+// wide, and moves to the next line. Text that ends exactly at the right margin
+// leaves nothing to erase, and the cursor can still be on its last character,
+// which ESC[K would erase.
+func (g *Game) endLine(width int) {
+	if g.termWidth <= 0 || width%g.termWidth != 0 {
+		g.DrawBuffer.WriteString("\033[K")
+	}
+	g.DrawBuffer.WriteString("\r\n")
 }
 
 func (g *Game) renderFrame() {
 	g.DrawBuffer.Reset()
 	g.DrawBuffer.WriteString("\033[H")
-	fmt.Fprintf(g.DrawBuffer, "TermTetris  —  Score: %d   (a/d move, s soft-drop, w rotate, q quit)\033[K\r\n", g.Score)
+	header := fmt.Sprintf("TermTetris  —  Score: %d   (a/d move, s soft-drop, w rotate, q quit)", g.Score)
+	g.DrawBuffer.WriteString(header)
+	g.endLine(utf8.RuneCountInString(header))
 
 	overlay := make(map[Position]bool)
 	if g.ActivePiece != nil {
@@ -121,7 +138,7 @@ func (g *Game) renderFrame() {
 				g.DrawBuffer.WriteString(g.symbolFor(cell))
 			}
 		}
-		g.DrawBuffer.WriteString("\033[K\r\n")
+		g.endLine(2 * len(row)) // every symbol is two columns wide
 	}
 	// Erase anything a resize or a wrapped header left below the board.
 	g.DrawBuffer.WriteString("\033[J")
