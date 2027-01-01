@@ -210,7 +210,7 @@ func TestUnchangedFrameIsRedrawnWhenNeeded(t *testing.T) {
 		if len(g.frames) != 0 {
 			t.Error("unchanged frame was redrawn at once")
 		}
-		time.Sleep(fallInterval)
+		time.Sleep(2 * fallInterval)
 		g.Render()
 		if len(g.frames) != 1 || <-g.frames != first {
 			t.Error("unchanged frame was not redrawn later")

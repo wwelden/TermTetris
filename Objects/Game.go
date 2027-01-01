@@ -136,7 +136,7 @@ func (g *Game) Render() {
 	g.termWidth, g.termHeight = width, height
 	g.renderFrame()
 	frame := syncBegin + g.DrawBuffer.String() + syncEnd
-	if frame == g.lastFrame && !redraw && time.Since(g.lastRender) < fallInterval {
+	if frame == g.lastFrame && !redraw && time.Since(g.lastRender) < 2*fallInterval { // never just before a fall
 		return
 	}
 	g.lastFrame, g.lastRender = frame, time.Now()
