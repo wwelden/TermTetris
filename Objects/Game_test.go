@@ -15,6 +15,7 @@ func newTestGame(w, h int) *Game {
 		GameBoard:  &Board{Width: w, Height: h},
 		PressedKey: make(chan byte, keyQueueSize),
 		frames:     make(chan string, 1),
+		written:    make(chan struct{}),
 	}
 	g.FillBoard(w, h)
 	return g
@@ -208,6 +209,8 @@ type screen struct {
 	wrapsWide bool // two-column symbols wrap even then, as in Vim and Neovim
 	erased    int  // visible characters erased so far
 	scrolled  int  // rows scrolled off the top so far
+
+	shell *screen // what the alternate screen hides while it is on
 }
 
 func newScreen(width, height int, fill string) *screen {
@@ -261,6 +264,8 @@ func (s *screen) put(r rune) {
 	}
 }
 
+const gameOverRow = "\033[24;1H" // below a board of 22 rows and the header
+
 func (s *screen) write(t *testing.T, out string) {
 	t.Helper()
 	for out != "" {
@@ -275,11 +280,36 @@ func (s *screen) write(t *testing.T, out string) {
 				s.erase(row, 0)
 			}
 			out = rest
+		} else if rest, ok := strings.CutPrefix(out, altScreenOn); ok {
+			shell := *s
+			s.shell, s.cells, out = &shell, newScreen(s.width, len(s.cells), " ").cells, rest
+		} else if rest, ok := strings.CutPrefix(out, altScreenOff); ok {
+			scrolled := s.scrolled
+			*s, out = *s.shell, rest
+			s.scrolled = scrolled
+		} else if rest, ok := strings.CutPrefix(out, clearScreen); ok {
+			s.cells, out = newScreen(s.width, len(s.cells), " ").cells, rest
+			s.row, s.col, s.wrap = 0, 0, false
+		} else if rest, ok := strings.CutPrefix(out, hideCursor); ok {
+			out = rest
+		} else if rest, ok := strings.CutPrefix(out, showCursor); ok {
+			out = rest
+		} else if rest, ok := strings.CutPrefix(out, syncBegin); ok {
+			out = rest
+		} else if rest, ok := strings.CutPrefix(out, syncEnd); ok {
+			out = rest
+		} else if rest, ok := strings.CutPrefix(out, gameOverRow); ok {
+			s.row, s.col, s.wrap, out = min(23, len(s.cells)-1), 0, false, rest
 		} else if rest, ok := strings.CutPrefix(out, "\r\n"); ok {
+			s.newRow()
+			out = rest
+		} else if rest, ok := strings.CutPrefix(out, "\n"); ok { // the shell's settings add the \r
 			s.newRow()
 			out = rest
 		} else if rest, ok := strings.CutPrefix(out, "\r\033[B"); ok {
 			s.row, s.col, s.wrap, out = min(s.row+1, len(s.cells)-1), 0, false, rest
+		} else if rest, ok := strings.CutPrefix(out, "\r"); ok {
+			s.col, s.wrap, out = 0, false, rest
 		} else if rest, ok := strings.CutPrefix(out, "\033[C"); ok {
 			s.col, s.wrap, out = min(s.col+1, s.width-1), false, rest
 		} else if rest, ok := strings.CutPrefix(out, "\b"); ok {

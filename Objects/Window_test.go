@@ -65,6 +65,29 @@ func TestFrameFitsTheWindowAtAnySize(t *testing.T) {
 	}
 }
 
+func TestGameOverMessageFitsTheWindow(t *testing.T) {
+	const msg = "Game Over! q to exit"
+	for width := 1; width <= 80; width++ {
+		for height := 1; height <= 26; height++ {
+			g := sizedGame(0, width, height)
+			g.gameOver = true
+			s := newScreen(width, height, "x")
+			lines := g.drawOn(t, s)
+			row := min(23, height-1) // below the board, if there is room
+			if want := msg[:min(len(msg), width)]; lines[row] != strings.TrimRight(want, " ") {
+				t.Fatalf("%dx%d: row %d shows %q, want %q", width, height, row, lines[row], want)
+			}
+			if width >= 24 && height >= 23 && !slices.Equal(lines[1:22], boardLines()[:21]) {
+				t.Fatalf("%dx%d: part of the board is missing:\n%s", width, height, strings.Join(lines, "\n"))
+			}
+			g.drawOn(t, s)
+			if s.scrolled != 0 || s.noWrap {
+				t.Fatalf("%dx%d: scrolled %d rows, automatic wrapping left off: %v", width, height, s.scrolled, s.noWrap)
+			}
+		}
+	}
+}
+
 // showsNeededSize reports whether the lines show 24x23: on one line if the
 // window is wide enough, else split across lines. Windows with fewer than five
 // cells have to show as much of it as fits.
