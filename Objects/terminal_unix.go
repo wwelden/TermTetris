@@ -3,6 +3,8 @@
 package Objects
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
@@ -16,6 +18,7 @@ import (
 func (t *terminal) startSignals() {
 	t.sigs = make(chan os.Signal, 8)
 	t.cont = make(chan os.Signal, 1)
+	t.neverSuspend = suspendIgnored()
 	// A background process gets SIGTTIN for reading the keyboard. Its default
 	// action would stop the game again before it could handle a fatal signal.
 	signal.Notify(t.cont, unix.SIGCONT, unix.SIGTTIN)
@@ -26,7 +29,10 @@ func (t *terminal) startSignals() {
 }
 
 func (t *terminal) catchSignals() {
-	signal.Notify(t.sigs, unix.SIGTERM, unix.SIGQUIT, unix.SIGTSTP)
+	signal.Notify(t.sigs, unix.SIGTERM, unix.SIGQUIT)
+	if !t.neverSuspend {
+		signal.Notify(t.sigs, unix.SIGTSTP)
+	}
 	for _, sig := range []os.Signal{unix.SIGINT, unix.SIGHUP} {
 		if !signal.Ignored(sig) { // as under nohup
 			signal.Notify(t.sigs, sig)
@@ -38,19 +44,41 @@ func (t *terminal) catchSignals() {
 // and gives it back when a signal ends or suspends the game.
 func (t *terminal) watchSignals() {
 	for {
-		t.enter()
+		t.untilFatal(t.enter)
 		select {
 		case sig := <-t.sigs:
-			if sig != unix.SIGTSTP {
-				t.leaveForGood(stalledOutput, "")
-				die(sig)
-			}
-			t.leave(suspended, "")
+			t.dieIfFatal(sig)
+			t.untilFatal(func() { t.leave(suspended, "") })
 			t.stopProcess()
 		case <-t.cont: // for example after SIGSTOP, which can't be caught
 		}
 		for !inForeground() { // resumed with bg
 			t.stopProcess()
+		}
+	}
+}
+
+func (t *terminal) dieIfFatal(sig os.Signal) {
+	if sig != unix.SIGTSTP {
+		t.leaveForGood(stalledOutput, "")
+		die(sig)
+	}
+}
+
+// untilFatal waits for f, which a stalled terminal can block, but still lets a
+// fatal signal end the game.
+func (t *terminal) untilFatal(f func()) {
+	done := make(chan struct{})
+	go func() {
+		f()
+		close(done)
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		case sig := <-t.sigs:
+			t.dieIfFatal(sig)
 		}
 	}
 }
@@ -93,6 +121,17 @@ func die(sig os.Signal) {
 // the shell runs as this job, such as a script that started the game.
 func suspendJob() {
 	_ = unix.Kill(0, unix.SIGTSTP)
+}
+
+// suspendIgnored reports whether the game was started with SIGTSTP ignored, as
+// by a script that must not be suspended. Stopping only the game would hang it.
+// Go can't tell, but Linux lists the ignored signals as a hexadecimal mask.
+func suspendIgnored() bool {
+	status, _ := os.ReadFile("/proc/self/status")
+	_, rest, _ := bytes.Cut(status, []byte("\nSigIgn:"))
+	var ignored uint64
+	_, _ = fmt.Sscanf(string(rest), "%x", &ignored)
+	return ignored&(1<<(uint(unix.SIGTSTP)-1)) != 0
 }
 
 // inForeground reports whether the game may change the terminal. The system

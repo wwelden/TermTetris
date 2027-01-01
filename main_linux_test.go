@@ -258,6 +258,11 @@ func TestIgnoredHangupStaysIgnored(t *testing.T) {
 
 // A terminal that stops taking output blocks the game inside a write.
 func TestSignalWorksWhileTheTerminalIsStalled(t *testing.T) {
+	t.Run("SIGTERM", func(t *testing.T) { testStalled(t, unix.SIGTERM) })
+	t.Run("SIGTSTP, SIGTERM", func(t *testing.T) { testStalled(t, unix.SIGTSTP, unix.SIGTERM) })
+}
+
+func testStalled(t *testing.T, sigs ...syscall.Signal) {
 	t.Parallel()
 	s := newSession(t, 24, "main")
 	s.start()
@@ -267,7 +272,10 @@ func TestSignalWorksWhileTheTerminalIsStalled(t *testing.T) {
 		n, err := unix.Poll(poll, 100) // six frames
 		return n == 0 && err == nil
 	})
-	_ = s.cmd.Process.Signal(unix.SIGTERM)
+	for _, sig := range sigs {
+		_ = s.cmd.Process.Signal(sig)
+		time.Sleep(50 * time.Millisecond) // let it start handling the signal
+	}
 	s.waitForExit()
 	if got := s.settings(); got != s.before {
 		t.Errorf("terminal settings are %+v, want %+v", got, s.before)
@@ -400,6 +408,39 @@ func TestRefusesToStartWithoutATerminalForOutput(t *testing.T) {
 	if got := s.settings(); got != s.before {
 		t.Errorf("terminal settings are %+v, want %+v", got, s.before)
 	}
+}
+
+// Stopping only the game would hang a script that can't be suspended.
+func TestCtrlZUnderAScriptThatIgnoresIt(t *testing.T) {
+	t.Parallel()
+	s := newSession(t, 24, "main", "sh", "-mc",
+		`sh -c 'trap "" TSTP; "$0"; echo "[done]"' "$0"`, os.Args[0])
+	s.start()
+	s.read()
+	s.waitFor("Score:", 1)
+	s.send("\x1a")
+	time.Sleep(200 * time.Millisecond) // longer than the game takes to suspend
+	s.send("q")
+	s.waitFor("[done]", 1)
+	s.waitForExit()
+	s.checkRestored()
+}
+
+func TestSettingsChangedWhileSuspendedAreKept(t *testing.T) {
+	t.Parallel()
+	s := runAsJob(t)
+	s.send("\x1a")
+	s.waitFor("[back in the shell]", 1)
+	s.before.Iflag ^= unix.IXON
+	if err := unix.IoctlSetTermios(int(s.slave.Fd()), unix.TCSETS, &s.before); err != nil {
+		t.Fatal(err)
+	}
+	s.send("\n")
+	s.waitFor(altScreenOn, 2)
+	s.send("q")
+	s.waitFor("[done]", 1)
+	s.waitForExit()
+	s.checkRestored()
 }
 
 // runAsJob runs the game from a shell with job control, which reports when the

@@ -49,6 +49,8 @@ type terminal struct {
 
 	sigs chan os.Signal // signals that kill or suspend the game
 	cont chan os.Signal // the game was resumed or is in the background
+
+	neverSuspend bool // whoever started the game can't be suspended
 }
 
 // open remembers the terminal's settings and changes them for the game. It
@@ -83,8 +85,13 @@ func (t *terminal) enter() {
 	}
 	t.redraw.Store(true)
 	if t.hasKeyboard() {
-		if _, t.err = term.MakeRaw(int(os.Stdin.Fd())); t.err != nil {
+		previous, err := term.MakeRaw(int(os.Stdin.Fd()))
+		if err != nil {
+			t.err = err
 			return
+		}
+		if t.state == suspended { // they can have changed meanwhile
+			t.saved.Store(previous)
 		}
 	}
 	out := clearScreen + hideCursor

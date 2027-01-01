@@ -2,9 +2,13 @@ package Objects
 
 import (
 	"errors"
+	"io"
+	"os"
 	"strings"
 	"testing"
 	"testing/synctest"
+
+	"golang.org/x/term"
 )
 
 func TestLeavingTwiceRestoresOnce(t *testing.T) {
@@ -50,6 +54,27 @@ func TestWriteErrorStopsTheGame(t *testing.T) {
 		}
 		if !errors.Is(g.drawErr, errBroken) {
 			t.Errorf("drawErr = %v, want %v", g.drawErr, errBroken)
+		}
+	})
+}
+
+func TestFailedResumeStopsTheGame(t *testing.T) {
+	stdin := os.Stdin
+	defer func() { os.Stdin = stdin }()
+	r, w, err := os.Pipe() // can't be put into raw mode
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	os.Stdin = r
+
+	synctest.Test(t, func(t *testing.T) {
+		g := newTestGame(8, 6)
+		g.tty.saved.Store(new(term.State))
+		g.tty.state = suspended
+		if ran := play(g, keyboard(t), io.Discard); ran > 2*tickDuration || g.drawErr == nil {
+			t.Errorf("game ran for %v, drawErr = %v, want it stopped with an error", ran, g.drawErr)
 		}
 	})
 }
