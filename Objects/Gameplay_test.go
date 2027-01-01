@@ -56,8 +56,8 @@ func TestGameRunsWithoutInputAndQuitsOnKey(t *testing.T) {
 	timedOut := time.AfterFunc(10*time.Second, func() { cmd.Process.Kill() })
 	defer timedOut.Stop()
 
-	// Gravity moves the piece every fallInterval, so this covers one fall.
-	const silentFrames = int(fallInterval/tickDuration) + 10
+	// Without input only gravity changes the frame, so this covers two falls.
+	const silentFrames = 2
 	frames := 0
 	var first, current string
 	sc := bufio.NewScanner(stdout)

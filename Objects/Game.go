@@ -24,6 +24,8 @@ type Game struct {
 
 	lastFall   time.Time   // when the active piece last fell, or was due to
 	frames     chan string // the newest frame, until writeOutput takes it
+	lastFrame  string      // the last frame put in frames, and when
+	lastRender time.Time
 	prevTermSt *term.State
 	termWidth  int  // columns, 0 if unknown
 	termHeight int  // rows, 0 if unknown
@@ -59,9 +61,7 @@ const (
 	escTimeout      = 100 * time.Millisecond // longest wait after ESC for the rest of a sequence
 	sequenceTimeout = time.Second            // longest wait after ESC [ or ESC O
 
-	// How long quitting waits for the terminal to take the last output. Two
-	// frames fit in this at 9600 baud.
-	exitTimeout = 2 * time.Second
+	exitTimeout = 2 * time.Second // how long quitting waits for the terminal to take the last output
 
 	// Synchronized output (DEC mode 2026): the terminal shows everything
 	// between these at once. Terminals without it ignore them.
@@ -121,16 +121,24 @@ func (g *Game) symbolFor(cell byte) string {
 }
 
 // Render hands the current frame to writeOutput and never waits for the
-// terminal. A frame that is still unwritten is replaced.
+// terminal. A frame that is still unwritten is replaced. Unchanged frames are
+// skipped, since output that a slow terminal can't keep up with delays what the
+// player sees, but one is still drawn now and then in case something else
+// disturbed the screen.
 func (g *Game) Render() {
 	// Read every frame, so a resize is picked up by the next one.
 	g.termWidth, g.termHeight, _ = term.GetSize(int(os.Stdout.Fd()))
 	g.renderFrame()
+	frame := syncBegin + g.DrawBuffer.String() + syncEnd
+	if frame == g.lastFrame && time.Since(g.lastRender) < fallInterval {
+		return
+	}
+	g.lastFrame, g.lastRender = frame, time.Now()
 	select {
 	case <-g.frames:
 	default:
 	}
-	g.frames <- syncBegin + g.DrawBuffer.String() + syncEnd
+	g.frames <- frame
 }
 
 // writeOutput does all the writing while the game runs, so a terminal that

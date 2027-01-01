@@ -132,6 +132,48 @@ func TestSlowOutputDoesNotSlowGravity(t *testing.T) {
 	})
 }
 
+// countingTerminal counts writes and accepts them at once.
+type countingTerminal int
+
+func (c *countingTerminal) Write(p []byte) (int, error) {
+	*c++
+	return len(p), nil
+}
+
+// Issue #13: redrawing an unchanged screen keeps a slow terminal busy, so the
+// player sees everything late.
+func TestUnchangedFramesAreNotRedrawn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newTestGame(12, 22)
+		place(g, single, 5, 0)
+		var writes countingTerminal
+		play(g, keyboard(t, 10*fallInterval+tickDuration/2, "aq"), &writes)
+		// Setup and cleanup, the first frame, ten falls. The loop ends before
+		// it can draw the last move.
+		if writes != 13 {
+			t.Errorf("game wrote %d times, want 13", writes)
+		}
+	})
+}
+
+// A screen that something else disturbed is redrawn even if nothing moves.
+func TestUnchangedFrameIsRedrawnEventually(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newTestGame(12, 22)
+		g.Render()
+		first := <-g.frames
+		g.Render()
+		if len(g.frames) != 0 {
+			t.Error("unchanged frame was redrawn at once")
+		}
+		time.Sleep(fallInterval)
+		g.Render()
+		if len(g.frames) != 1 || <-g.frames != first {
+			t.Error("unchanged frame was not redrawn later")
+		}
+	})
+}
+
 // Issue #13: frames that come late on a busy machine must not add up to slower
 // falling, and a long pause must not make the piece plunge.
 func TestGravityFollowsTheClock(t *testing.T) {
