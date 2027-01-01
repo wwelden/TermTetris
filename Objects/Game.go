@@ -26,10 +26,11 @@ type Game struct {
 	frames     chan string // the newest frame, until writeOutput takes it
 	lastFrame  string      // the last frame put in frames, and when
 	lastRender time.Time
-	prevTermSt *term.State
-	termWidth  int  // columns, 0 if unknown
-	termHeight int  // rows, 0 if unknown
-	onLastRow  bool // the last frame left the cursor on the window's last row
+	written    chan struct{} // closed when writeOutput ends
+	drawErr    error         // why it ended early; read only after written is closed
+	tty        terminal
+	termWidth  int // columns, 0 if unknown
+	termHeight int // rows, 0 if unknown
 }
 
 const (
@@ -61,7 +62,9 @@ const (
 	escTimeout      = 100 * time.Millisecond // longest wait after ESC for the rest of a sequence
 	sequenceTimeout = time.Second            // longest wait after ESC [ or ESC O
 
-	exitTimeout = 2 * time.Second // how long quitting waits for the terminal to take the last output
+	exitTimeout  = 2 * time.Second        // how long quitting waits for the terminal to take output
+	inputQuiet   = 100 * time.Millisecond // a gap this long ends a paste
+	discardLimit = 3 * time.Second        // for a key that is never released
 
 	// Synchronized output (DEC mode 2026): the terminal shows everything
 	// between these at once. Terminals without it ignore them.
@@ -124,15 +127,16 @@ func (g *Game) symbolFor(cell byte) string {
 // terminal. A frame that is still unwritten is replaced. Unchanged frames are
 // skipped, since output that a slow terminal can't keep up with delays what the
 // player sees. One is still drawn after a resize, which can garble the screen,
-// and now and then in case something else did.
+// when the game's screen was set up, and now and then in case something else
+// disturbed it.
 func (g *Game) Render() {
 	// Read every frame, so a resize is picked up by the next one.
 	width, height, _ := term.GetSize(int(os.Stdout.Fd()))
-	resized := width != g.termWidth || height != g.termHeight
+	redraw := g.tty.redraw.Load() || width != g.termWidth || height != g.termHeight
 	g.termWidth, g.termHeight = width, height
 	g.renderFrame()
 	frame := syncBegin + g.DrawBuffer.String() + syncEnd
-	if frame == g.lastFrame && !resized && time.Since(g.lastRender) < fallInterval {
+	if frame == g.lastFrame && !redraw && time.Since(g.lastRender) < fallInterval {
 		return
 	}
 	g.lastFrame, g.lastRender = frame, time.Now()
@@ -143,22 +147,16 @@ func (g *Game) Render() {
 	g.frames <- frame
 }
 
-// writeOutput does all the writing while the game runs, so a terminal that
-// stops taking output blocks only this goroutine. It ends after g.frames is
-// closed and the last frame is written.
-func (g *Game) writeOutput(out io.Writer, done chan<- struct{}) {
-	defer close(done)
-	fmt.Fprint(out, "\033[2J\033[H\033[?25l")
+// writeOutput draws all the frames, so a terminal that stops taking output
+// blocks only this goroutine. It ends after g.frames is closed and the last
+// frame is written, or when the terminal can't be drawn on.
+func (g *Game) writeOutput() {
+	defer close(g.written)
 	for frame := range g.frames {
-		fmt.Fprint(out, frame)
+		if g.drawErr = g.tty.write(frame); g.drawErr != nil {
+			return
+		}
 	}
-	if g.onLastRow {
-		fmt.Fprint(out, "\r\n") // keep what follows off the frame's last line
-	}
-	if g.gameOver {
-		fmt.Fprintf(out, "\r\nGame Over!  Final score: %d\r\n", g.Score)
-	}
-	fmt.Fprint(out, "\033[?25h")
 }
 
 func (g *Game) sizeKnown() bool {
@@ -202,16 +200,29 @@ func (g *Game) endLine(width int) {
 // erases anything a resize or a wrapped header left below it. A frame as tall
 // as the window has nothing below it, so the cursor stays on its last line.
 func (g *Game) endFrame(width, rows int) {
-	g.onLastRow = g.sizeKnown() && rows >= g.termHeight
-	if g.onLastRow {
+	if g.sizeKnown() && rows >= g.termHeight {
 		g.eraseRest(width)
 	} else {
 		g.endLine(width)
 		g.DrawBuffer.WriteString("\033[J")
 	}
+	if g.gameOver {
+		g.renderGameOver()
+	}
 	if g.sizeKnown() {
 		g.DrawBuffer.WriteString(wrapOn)
 	}
+}
+
+// renderGameOver draws a message on the line below the board, or on the last
+// line of a smaller window.
+func (g *Game) renderGameOver() {
+	msg := "Game Over! q to exit"
+	if g.sizeKnown() {
+		msg = msg[:min(len(msg), g.termWidth)]
+	}
+	fmt.Fprintf(g.DrawBuffer, "\033[%d;1H%s", g.GameBoard.Height+2, msg)
+	g.eraseRest(len(msg))
 }
 
 // header returns the longest header that fits the window on one line.
@@ -314,11 +325,13 @@ func (g *Game) renderFrame() {
 	}
 }
 
-func (g *Game) Start() {
+// Start plays one game. Standard output must be a terminal.
+func (g *Game) Start() error {
 	g.Score = 0
 	g.isRunning = true
 	g.PressedKey = make(chan byte, keyQueueSize)
 	g.frames = make(chan string, 1)
+	g.written = make(chan struct{})
 	if g.GameBoard.Width < 8 {
 		g.GameBoard.Width = 8
 	}
@@ -327,55 +340,96 @@ func (g *Game) Start() {
 	}
 	g.FillBoard(g.GameBoard.Width, g.GameBoard.Height)
 
-	if err := g.enterRawMode(); err != nil {
-		fmt.Fprintln(os.Stderr, "warning: could not enter raw mode:", err)
+	// Deferred so that it also runs when the game panics.
+	wait, result := exitTimeout, ""
+	defer func() { g.tty.leaveForGood(wait, result) }()
+	if err := g.tty.open(os.Stdout); err != nil {
+		return fmt.Errorf("could not set up the terminal: %w", err)
 	}
-	defer g.restoreTerminal()
-
-	written := make(chan struct{})
-	go g.writeOutput(os.Stdout, written)
-	defer func() {
-		close(g.frames)
-		select {
-		case <-written:
-		case <-time.After(exitTimeout): // output is stalled, so the cursor can't be shown
-		}
-	}()
-
+	go g.writeOutput()
 	go g.readInput(os.Stdin)
 
 	g.spawnNext()
 	g.loop()
-	go func() { // keep taking input, or what is left unread goes to the shell
-		for range g.PressedKey {
-		}
-	}()
 
-	g.Render()
+	close(g.frames)
+	if !g.discardInput(g.written) {
+		wait = 0 // output is stalled and has had its time
+		return nil
+	}
+	if g.drawErr != nil {
+		return fmt.Errorf("could not draw the game: %w", g.drawErr)
+	}
+	result = g.result()
+	return nil
+}
+
+// discardInput drops key presses and pasted text until no more arrives, so
+// that the rest doesn't go to the shell. Given the channel that writeOutput
+// closes, it also goes on until then, and returns false if that takes too long.
+func (g *Game) discardInput(written <-chan struct{}) bool {
+	keyboard := g.tty.hasKeyboard() // the shell gets nothing from a pipe
+	var quiet <-chan time.Time
+	if keyboard {
+		quiet = time.After(inputQuiet)
+	}
+	keys := g.PressedKey
+	stalled, giveUp := time.After(exitTimeout), time.After(discardLimit)
+	for quiet != nil || written != nil {
+		select {
+		case _, ok := <-keys:
+			if !ok {
+				keys, quiet = nil, nil
+			} else if keyboard {
+				quiet = time.After(inputQuiet)
+			}
+		case <-quiet:
+			quiet = nil
+		case <-written:
+			written = nil
+		case <-stalled:
+			if written != nil {
+				return false
+			}
+		case <-giveUp:
+			return true
+		}
+	}
+	return true
+}
+
+// suspend handles Ctrl-Z. Piped input has no Ctrl-Z key.
+func (g *Game) suspend() {
+	if g.tty.hasKeyboard() {
+		g.discardInput(nil)
+		// Nothing falls between here and the stop, where nobody would see it.
+		g.lastFall = time.Now()
+		suspendJob()
+	}
+}
+
+// result is what the game leaves on the shell's screen. Without a keyboard the
+// game doesn't wait at the end, so this is where the final board can be seen.
+func (g *Game) result() string {
+	var out strings.Builder
+	out.WriteString("\r\033[K") // for terminals without an alternate screen
+	if g.gameOver {
+		if !g.tty.hasKeyboard() {
+			for _, row := range g.GameBoard.Brd {
+				for _, cell := range row {
+					out.WriteString(g.symbolFor(cell))
+				}
+				out.WriteString("\n")
+			}
+		}
+		out.WriteString("Game Over!  ")
+	}
+	fmt.Fprintf(&out, "Final score: %d\n", g.Score)
+	return out.String()
 }
 
 func (g *Game) Stop() {
 	g.isRunning = false
-}
-
-func (g *Game) enterRawMode() error {
-	fd := int(os.Stdin.Fd())
-	if !term.IsTerminal(fd) {
-		return nil
-	}
-	st, err := term.MakeRaw(fd)
-	if err != nil {
-		return err
-	}
-	g.prevTermSt = st
-	return nil
-}
-
-func (g *Game) restoreTerminal() {
-	if g.prevTermSt == nil {
-		return
-	}
-	_ = term.Restore(int(os.Stdin.Fd()), g.prevTermSt)
 }
 
 // readInput queues every key press, waiting if the queue is full, and closes
@@ -479,6 +533,8 @@ func (g *Game) applyKey(k byte) {
 	switch k {
 	case 'q', 'Q', 3: // q or Ctrl-C
 		g.Stop()
+	case 26: // Ctrl-Z
+		g.suspend()
 	case 'a', 'A':
 		g.tryMove(-1, 0)
 	case 'd', 'D':
@@ -591,7 +647,9 @@ func (g *Game) spawnNext() {
 	pos := Position{X: startX, Y: 0}
 	if !g.fits(shp, pos) {
 		g.gameOver = true
-		g.Stop()
+		if !g.tty.hasKeyboard() { // else the final board stays until the player quits
+			g.Stop()
+		}
 		return
 	}
 	g.ActivePiece = &Piece{Position: pos, shp: shp, color: col}
@@ -675,6 +733,10 @@ func (g *Game) loop() {
 		}
 		g.applyGravity(time.Now())
 		g.Render()
-		time.Sleep(tickDuration)
+		select {
+		case <-g.written: // the terminal can't be drawn on
+			g.Stop()
+		case <-time.After(tickDuration):
+		}
 	}
 }

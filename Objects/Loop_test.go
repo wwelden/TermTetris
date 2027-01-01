@@ -37,18 +37,21 @@ func TestMain(m *testing.M) {
 var single = Shape{Blocks: [][]string{{"X"}}}
 
 // play runs the real input reader, loop and output writer against the given
-// terminal and returns how long the game ran. Call it in a synctest bubble,
+// terminal, whose screen is set up already, leaves it and returns how long the game ran. Call it in a synctest bubble,
 // where sleeping takes no real time: a game that misses its quit key then plays
 // on until game over instead of hanging the test.
 func play(g *Game, in io.Reader, out io.Writer) time.Duration {
+	g.tty.out = io.Discard
+	g.tty.enter()
+	g.tty.out = out
 	start := time.Now()
-	written := make(chan struct{})
-	go g.writeOutput(out, written)
+	go g.writeOutput()
 	go g.readInput(in)
 	g.loop()
 	ran := time.Since(start)
 	close(g.frames)
-	<-written
+	<-g.written
+	g.tty.leave(closed, g.result())
 	return ran
 }
 
@@ -189,10 +192,10 @@ func TestUnchangedFramesAreNotRedrawn(t *testing.T) {
 		place(g, single, 5, 0)
 		var writes countingTerminal
 		play(g, keyboard(t, 10*fallInterval+tickDuration/2, "aq"), &writes)
-		// Setup and cleanup, the first frame, ten falls. The loop ends before
-		// it can draw the last move.
-		if writes != 13 {
-			t.Errorf("game wrote %d times, want 13", writes)
+		// Cleanup, the first frame, ten falls. The loop ends before it can
+		// draw the last move.
+		if writes != 12 {
+			t.Errorf("game wrote %d times, want 12", writes)
 		}
 	})
 }
@@ -363,53 +366,55 @@ func TestGameEndsWhenInputEnds(t *testing.T) {
 	}
 }
 
-// The writer clears the screen first, and leaves the last frame, the score and
-// a visible cursor.
+// The game switches to its own screen first, draws the last frame, and leaves
+// the score and a visible cursor on the shell's screen.
 func TestOutputEndsWithLastFrameAndScore(t *testing.T) {
 	g := newTestGame(8, 6)
+	var out strings.Builder
+	g.tty.out = &out
+	g.tty.enter()
 	g.Render()
 	g.Score, g.gameOver = 300, true
 	g.Render() // replaces the first frame, which was never written
 	close(g.frames)
+	g.writeOutput()
+	g.tty.leave(closed, g.result())
 
-	var out strings.Builder
-	g.writeOutput(&out, make(chan struct{}))
-	want := "\033[2J\033[H\033[?25l" + syncBegin + g.DrawBuffer.String() + syncEnd +
-		"\r\nGame Over!  Final score: 300\r\n\033[?25h"
+	side := WallCellSymbol + strings.Repeat(EmptyCellSymbol, 6) + WallCellSymbol + "\n"
+	want := altScreenOn + "\033[2J\033[H\033[?25l" + syncBegin + g.DrawBuffer.String() + syncEnd +
+		syncEnd + wrapOn + "\033[?25h" + altScreenOff +
+		"\r\033[K" + strings.Repeat(side, 5) + strings.Repeat(WallCellSymbol, 8) + "\n" + // nobody can press q here
+		"Game Over!  Final score: 300\n"
 	if out.String() != want {
 		t.Errorf("wrote %q, want %q", out.String(), want)
 	}
 }
 
-// Whatever follows the last frame starts below the board, even if the board
-// reaches the last row of the window.
-func TestExitOutputLandsBelowTheBoard(t *testing.T) {
-	const score = "Game Over!  Final score: 0"
-	for _, tt := range []struct {
-		width, height int
-		gameOver      bool
-		want          []string // the screen's last lines, from the floor down
-	}{
-		{24, 23, false, []string{"$"}},
-		{24, 23, true, []string{"", "Game Over!  Final score:", " 0", "$"}},
-		{80, 23, true, []string{"", score, "$"}},
-		{80, 24, false, []string{"$"}},
-		{80, 24, true, []string{"", score, "$"}},
-	} {
-		g := sizedGame(0, tt.width, tt.height)
-		g.gameOver = tt.gameOver
-		g.renderFrame()
-		g.frames <- g.DrawBuffer.String()
-		close(g.frames)
-		var out strings.Builder
-		g.writeOutput(&out, make(chan struct{}))
+// The score and the prompt follow what was on the shell's screen before the
+// game, whatever size the window has and whatever the last frame showed.
+func TestExitOutputLandsOnTheShellsScreen(t *testing.T) {
+	for _, size := range [][2]int{{80, 30}, {80, 24}, {80, 23}, {24, 23}, {80, 20}, {24, 5}} {
+		width, height := size[0], size[1]
+		for _, gameOver := range []bool{false, true} {
+			g := sizedGame(0, width, height)
+			var out strings.Builder
+			g.tty.out = &out
+			g.tty.enter()
+			g.gameOver = gameOver
+			g.renderFrame()
+			g.frames <- g.DrawBuffer.String()
+			close(g.frames)
+			g.writeOutput()
+			g.gameOver = false // so that the board isn't printed, as if q was pressed
+			g.tty.leave(closed, g.result())
 
-		s := newScreen(tt.width, tt.height, " ")
-		s.write(t, strings.NewReplacer("\033[2J", "", "\033[?25l", "", "\033[?25h", "").Replace(out.String())+"$ ")
-		want := append([]string{strings.Repeat(WallCellSymbol, 12)}, tt.want...)
-		if lines := s.lines(); !slices.Equal(lines[len(lines)-len(want):], want) {
-			t.Errorf("%dx%d, game over %v: screen shows\n%s\nwant it to end with\n%s", tt.width, tt.height, tt.gameOver,
-				strings.Join(lines, "\n"), strings.Join(want, "\n"))
+			s := newScreen(width, height, " ")
+			s.write(t, "$ ls\r\nmain.go\r\n$ ./tt\r\n"+out.String()+"$ ")
+			want := []string{"$ ls", "main.go", "$ ./tt", "Final score: 0", "$"}
+			if lines := s.lines(); !slices.Equal(lines[:len(want)], want) || s.scrolled != 0 {
+				t.Errorf("%dx%d, game over %v: screen scrolled %d rows and shows\n%s\nwant it to start with\n%s", width, height, gameOver,
+					s.scrolled, strings.Join(lines, "\n"), strings.Join(want, "\n"))
+			}
 		}
 	}
 }
