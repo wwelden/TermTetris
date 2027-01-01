@@ -51,6 +51,7 @@ func TestGameRunsWithoutInputAndQuitsOnKey(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	defer cmd.Process.Kill() // does nothing once the child has exited
 	timedOut := time.AfterFunc(10*time.Second, func() { cmd.Process.Kill() })
 	defer timedOut.Stop()
 
