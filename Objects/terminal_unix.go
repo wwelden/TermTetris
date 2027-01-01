@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -117,6 +118,22 @@ func (t *terminal) stopProcess() {
 // die ends the process with the signal's default action, so that the shell
 // sees what killed it.
 func die(sig os.Signal) {
+	if sig == unix.SIGQUIT {
+		// Go would print its stacks and exit with 2, but it would wait forever
+		// for a stalled terminal.
+		stacks := make([]byte, 1<<20)
+		stacks = stacks[:runtime.Stack(stacks, true)]
+		printed := make(chan struct{})
+		go func() {
+			fmt.Fprintf(os.Stderr, "SIGQUIT: quit\n\n%s", stacks)
+			close(printed)
+		}()
+		select {
+		case <-printed:
+		case <-time.After(stalledOutput):
+		}
+		os.Exit(2)
+	}
 	signal.Reset(sig)
 	_ = unix.Kill(unix.Getpid(), sig.(syscall.Signal))
 	time.Sleep(time.Second)

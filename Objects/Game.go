@@ -341,7 +341,7 @@ func (g *Game) Start() error {
 	g.FillBoard(g.GameBoard.Width, g.GameBoard.Height)
 
 	// Deferred so that it also runs when the game panics.
-	wait, result := exitTimeout, ""
+	wait, result := stalledOutput, ""
 	defer func() { g.tty.leaveForGood(wait, result) }()
 	if err := g.tty.open(os.Stdout); err != nil {
 		return fmt.Errorf("could not set up the terminal: %w", err)
@@ -352,15 +352,20 @@ func (g *Game) Start() error {
 	g.spawnNext()
 	g.loop()
 
+	deadline := time.Now().Add(exitTimeout)
 	close(g.frames)
 	if !g.discardInput(g.written) {
 		wait = 0 // output is stalled and has had its time
 		return nil
 	}
+	go func() { // the last output can still get stuck, so keep taking input
+		for range g.PressedKey {
+		}
+	}()
 	if g.drawErr != nil {
 		return fmt.Errorf("could not draw the game: %w", g.drawErr)
 	}
-	result = g.result()
+	wait, result = max(time.Until(deadline), stalledOutput), g.result()
 	return nil
 }
 

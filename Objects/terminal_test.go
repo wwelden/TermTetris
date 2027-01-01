@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"golang.org/x/term"
 )
@@ -73,8 +74,31 @@ func TestFailedResumeStopsTheGame(t *testing.T) {
 		g := newTestGame(8, 6)
 		g.tty.saved.Store(new(term.State))
 		g.tty.state = suspended
-		if ran := play(g, keyboard(t), io.Discard); ran > 2*tickDuration || g.drawErr == nil {
+		if ran := play(g, keyboard(t, time.Second, io.EOF), io.Discard); ran > 2*tickDuration || g.drawErr == nil {
 			t.Errorf("game ran for %v, drawErr = %v, want it stopped with an error", ran, g.drawErr)
 		}
+		time.Sleep(time.Second) // let the keyboard finish
+	})
+}
+
+// stuckTerminal takes no output until it is closed.
+type stuckTerminal chan struct{}
+
+func (s stuckTerminal) Write(p []byte) (int, error) {
+	<-s
+	return len(p), nil
+}
+
+// The terminal can also stall after the last frame, while the game leaves.
+func TestLeavingAStalledTerminalEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stuck := make(stuckTerminal)
+		tty := terminal{out: stuck, state: playing}
+		start := time.Now()
+		tty.leaveForGood(exitTimeout, "Final score: 0\n")
+		if took := time.Since(start); took != exitTimeout {
+			t.Errorf("leaving took %v, want %v", took, exitTimeout)
+		}
+		close(stuck)
 	})
 }

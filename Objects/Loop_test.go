@@ -4,12 +4,15 @@ import (
 	"errors"
 	"io"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/term"
 )
 
 // TestMain puts a pipe between the tests and stdout. Render asks stdout for the
@@ -223,6 +226,46 @@ func TestUnchangedFrameIsRedrawnWhenNeeded(t *testing.T) {
 	})
 }
 
+// The screen is blank after resuming, and what was drawn meanwhile is lost.
+func TestUnchangedFrameIsRedrawnAfterResuming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newTestGame(12, 22)
+		var out strings.Builder
+		g.tty.out = &out
+		g.tty.enter()
+		go g.writeOutput()
+		defer close(g.frames)
+		render := func() string { // what one frame puts on the terminal
+			g.Render()
+			synctest.Wait()
+			defer out.Reset()
+			return out.String()
+		}
+		first := strings.TrimPrefix(render(), altScreenOn+clearScreen+hideCursor)
+		if !strings.HasPrefix(first, syncBegin) {
+			t.Fatalf("the first frame is %q", first)
+		}
+		if again := render(); again != "" {
+			t.Errorf("unchanged frame was redrawn: %q", again)
+		}
+
+		g.tty.leave(suspended, "")
+		out.Reset()
+		g.Score = 100 // a new frame, which the shell must not get
+		if frame := render(); frame != "" {
+			t.Errorf("drew while the shell had the terminal: %q", frame)
+		}
+		g.tty.enter()
+		out.Reset()
+		if frame := render(); !strings.Contains(frame, "Score: 100") {
+			t.Errorf("drew %q after resuming, want the whole frame", frame)
+		}
+		if again := render(); again != "" {
+			t.Errorf("unchanged frame was redrawn after the first one: %q", again)
+		}
+	})
+}
+
 // Issue #13: frames that come late on a busy machine must not add up to slower
 // falling, and a long pause must not make the piece plunge.
 func TestGravityFollowsTheClock(t *testing.T) {
@@ -248,6 +291,45 @@ func TestGravityFollowsTheClock(t *testing.T) {
 	}
 	if got := g.ActivePiece.Position.Y; got != 1 {
 		t.Errorf("piece fell %d rows right after a long pause, want 1", got)
+	}
+}
+
+// At the end the board stays until the player quits. That takes a q or the end
+// of the input, and other keys do nothing.
+func TestGameOverEndsWithQuitOrInput(t *testing.T) {
+	for name, quit := range map[string]any{"q": "q", "Ctrl-C": "\x03", "end of input": io.EOF} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := newTestGame(12, 22)
+				fillRow(g, 0, RedCell)             // no room for a piece
+				g.tty.saved.Store(new(term.State)) // there is a keyboard
+				before, start := boardCopy(g), time.Now()
+				g.spawnNext()
+				if !g.gameOver {
+					t.Fatal("a piece fit into a full row")
+				}
+				go g.readInput(keyboard(t, 10*fallInterval, "asdw", 10*fallInterval, quit))
+				g.loop()
+				if ran, want := time.Since(start), 20*fallInterval; ran < want || ran > want+2*tickDuration {
+					t.Errorf("the final board stayed for %v, want %v", ran, want)
+				}
+				if !reflect.DeepEqual(g.GameBoard.Brd, before) {
+					t.Error("the final board changed")
+				}
+			})
+		})
+	}
+}
+
+func TestCtrlZPassesTheEscapeFilter(t *testing.T) {
+	g := newTestGame(12, 22)
+	g.readInput(strings.NewReader("\x1a\x1b[1;5D\x1a\x1b[\x1a\x1b\x1a"))
+	var got []byte
+	for k := range g.PressedKey {
+		got = append(got, k)
+	}
+	if string(got) != "\x1a\x1a\x1a\x1a" {
+		t.Errorf("read %q, want four times Ctrl-Z", got)
 	}
 }
 

@@ -19,7 +19,8 @@ const (
 	hideCursor   = "\033[?25l"
 	showCursor   = "\033[?25h"
 
-	// How long a fatal signal waits for a terminal that takes no more output.
+	// How long a fatal signal waits for a terminal that takes no more output,
+	// and quitting at least for the last line.
 	stalledOutput = 500 * time.Millisecond
 )
 
@@ -111,15 +112,20 @@ func (t *terminal) leave(next screenState, result string) {
 	if t.state == closed {
 		return
 	}
-	if t.state != suspended {
+	restore := t.state != suspended
+	if restore && next == closed {
 		// Settings first: unlike the output, this can't get stuck.
 		t.restoreSettings()
 	}
 	if t.state == playing {
 		result = syncEnd + wrapOn + showCursor + altScreenOff + result
 	}
-	t.state = next
 	_, _ = io.WriteString(t.out, result)
+	if restore && next == suspended {
+		// Settings last, so that q still works while the output is stuck.
+		t.restoreSettings()
+	}
+	t.state = next
 }
 
 // leaveForGood is leave for a process that is about to end. If a write to a

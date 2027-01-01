@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -25,6 +26,7 @@ const (
 	altScreenOff = "\033[?1049l"
 	hideCursor   = "\033[?25l"
 	showCursor   = "\033[?25h"
+	syncEnd      = "\033[?2026l"
 	patience     = 10 * time.Second
 )
 
@@ -40,6 +42,9 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
+	// The tests mostly wait, so they can overlap more than there are processors.
+	flag.Parse()
+	_ = flag.Set("test.parallel", "16")
 	os.Exit(m.Run())
 }
 
@@ -83,7 +88,8 @@ func newSession(t *testing.T, rows uint16, game string, args ...string) *session
 		args = []string{os.Args[0]}
 	}
 	s.cmd = exec.Command(args[0], args[1:]...)
-	s.cmd.Env = append(os.Environ(), "TERMTETRIS_TEST_GAME="+game)
+	// The race detector would otherwise add a second to every exit.
+	s.cmd.Env = append(os.Environ(), "TERMTETRIS_TEST_GAME="+game, "GORACE=atexit_sleep_ms=0")
 	s.cmd.Stdin, s.cmd.Stdout, s.cmd.Stderr = slave, slave, slave
 	return s
 }
@@ -119,6 +125,14 @@ func (s *session) read() {
 			}
 		}
 	}()
+}
+
+// hangUp closes the terminal, so that writing to it fails.
+func (s *session) hangUp() {
+	s.t.Helper()
+	if err := s.master.Close(); err != nil {
+		s.t.Fatal(err)
+	}
 }
 
 func (s *session) output() string {
@@ -190,6 +204,7 @@ func (s *session) shellScreen() string {
 func (s *session) checkRestored() {
 	s.t.Helper()
 	// The output can arrive a moment after the exit.
+	s.waitFor(altScreenOn, 1)
 	s.waitFor(altScreenOff, strings.Count(s.output(), altScreenOn))
 	out := s.output()
 	if strings.LastIndex(out, hideCursor) > strings.LastIndex(out, showCursor) {
@@ -206,7 +221,23 @@ func (s *session) checkRestored() {
 	}
 }
 
+// checkNothingLeft checks that no input is left for the shell. It changes the
+// settings, because the terminal counts only whole lines with the shell's.
+func (s *session) checkNothingLeft() {
+	s.t.Helper()
+	raw := s.settings()
+	raw.Lflag &^= unix.ICANON | unix.ECHO
+	if err := unix.IoctlSetTermios(int(s.slave.Fd()), unix.TCSETS, &raw); err != nil {
+		s.t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond) // for input that is still on its way
+	if n, err := unix.IoctlGetInt(int(s.slave.Fd()), unix.TIOCINQ); err != nil || n != 0 {
+		s.t.Errorf("%d bytes are left for the shell (%v)", n, err)
+	}
+}
+
 func TestEveryWayOutRestoresTheTerminal(t *testing.T) {
+	t.Parallel()
 	signalled := func(sig syscall.Signal) func(*session) {
 		return func(s *session) { _ = s.cmd.Process.Signal(sig) }
 	}
@@ -238,6 +269,9 @@ func TestEveryWayOutRestoresTheTerminal(t *testing.T) {
 				t.Errorf("the game ended with %q, want %q", got, tt.want)
 			}
 			s.checkRestored()
+			if tt.name == "SIGQUIT" && !strings.Contains(s.shellScreen(), "goroutine ") {
+				t.Error("the stacks are missing")
+			}
 		})
 	}
 }
@@ -256,27 +290,167 @@ func TestIgnoredHangupStaysIgnored(t *testing.T) {
 	}
 }
 
-// A terminal that stops taking output blocks the game inside a write.
+// stall starts the game on a terminal that takes no output and returns once the
+// terminal is full. Keys keep the frames changing until then, or for a few
+// frames longer if the game should be blocked inside a write.
+func (s *session) stall(blocked bool) {
+	s.t.Helper()
+	s.start()
+	s.waitUntil("raw mode", func() bool { return s.settings() != s.before })
+	want := 2 // once can also be a write that is about to finish
+	if blocked {
+		want = 6
+	}
+	keys, full := strings.Repeat("ad", 1000), 0
+	s.waitUntil("the output to fill up", func() bool {
+		s.send(keys[:1])
+		keys = keys[1:]
+		time.Sleep(20 * time.Millisecond) // more than a frame
+		poll := []unix.PollFd{{Fd: int32(s.slave.Fd()), Events: unix.POLLOUT}}
+		if n, err := unix.Poll(poll, 0); n != 0 || err != nil {
+			full = 0
+		} else {
+			full++
+		}
+		return full == want
+	})
+}
+
 func TestSignalWorksWhileTheTerminalIsStalled(t *testing.T) {
+	t.Parallel()
 	t.Run("SIGTERM", func(t *testing.T) { testStalled(t, unix.SIGTERM) })
+	t.Run("SIGQUIT", func(t *testing.T) { testStalled(t, unix.SIGQUIT) }) // Go's stacks don't fit either
 	t.Run("SIGTSTP, SIGTERM", func(t *testing.T) { testStalled(t, unix.SIGTSTP, unix.SIGTERM) })
 }
 
 func testStalled(t *testing.T, sigs ...syscall.Signal) {
 	t.Parallel()
 	s := newSession(t, 24, "main")
-	s.start()
-	s.waitUntil("raw mode", func() bool { return s.settings() != s.before })
-	s.waitUntil("the output to fill up", func() bool {
-		poll := []unix.PollFd{{Fd: int32(s.slave.Fd()), Events: unix.POLLOUT}}
-		n, err := unix.Poll(poll, 100) // six frames
-		return n == 0 && err == nil
-	})
+	s.stall(true)
 	for _, sig := range sigs {
 		_ = s.cmd.Process.Signal(sig)
 		time.Sleep(50 * time.Millisecond) // let it start handling the signal
 	}
+	s.checkExitWithin(1500 * time.Millisecond) // it waits for half a second, or twice that
+}
+
+// checkExitWithin checks that the game ends in time and restores the settings.
+// Nothing else can be restored on a stalled terminal.
+func (s *session) checkExitWithin(limit time.Duration) {
+	s.t.Helper()
+	start := time.Now()
 	s.waitForExit()
+	if took := time.Since(start); took > limit {
+		s.t.Errorf("the game took %v to exit, want at most %v", took, limit)
+	}
+	if got := s.settings(); got != s.before {
+		s.t.Errorf("terminal settings are %+v, want %+v", got, s.before)
+	}
+	s.checkNothingLeft()
+}
+
+func TestQuitWorksWhileTheTerminalIsStalled(t *testing.T) {
+	t.Parallel()
+	const limit = 2500 * time.Millisecond
+	for _, tt := range []struct {
+		name, keys string
+		blocked    bool
+	}{
+		{"q", "q", true},
+		{"Ctrl-C", "\x03", true},
+		{"q before a write blocks", "q", false},
+		{"q while suspending", "\x1aq", true},
+		{"q while suspending, before a write blocks", "\x1aq", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s := newSession(t, 24, "main")
+			s.stall(tt.blocked)
+			for i := range tt.keys {
+				time.Sleep(time.Duration(i) * 200 * time.Millisecond) // longer than Ctrl-Z discards keys
+				s.send(tt.keys[i : i+1])
+			}
+			s.checkExitWithin(limit)
+		})
+	}
+	t.Run("q, then a key held down", func(t *testing.T) {
+		t.Parallel()
+		s := newSession(t, 24, "main")
+		s.stall(true)
+		s.send("q")
+		go func() {
+			for {
+				select {
+				case <-s.exited:
+					return
+				case <-time.After(30 * time.Millisecond):
+					_, _ = s.master.WriteString("s")
+				}
+			}
+		}()
+		start := time.Now()
+		s.waitForExit()
+		if took := time.Since(start); took > limit {
+			t.Errorf("the game took %v to exit", took)
+		}
+	})
+	t.Run("game over", func(t *testing.T) {
+		t.Parallel()
+		s := newSession(t, 24, "small")
+		s.cmd.Stdin = nil // so that the game ends by itself
+		w, err := s.cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		s.fillUp()
+		s.start()
+		go func() {
+			for {
+				if _, err := io.WriteString(w, "s"); err != nil {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+		s.waitForExit()
+		if !s.cmd.ProcessState.Success() {
+			t.Errorf("the game ended with %q", s.cmd.ProcessState)
+		}
+	})
+}
+
+// fillUp leaves no room for the game's output.
+func (s *session) fillUp() {
+	s.t.Helper()
+	fd, err := unix.Open(s.slave.Name(), unix.O_WRONLY|unix.O_NONBLOCK|unix.O_NOCTTY, 0)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	for err == nil {
+		_, err = unix.Write(fd, make([]byte, 1024))
+	}
+	if err != unix.EAGAIN {
+		s.t.Fatal(err)
+	}
+}
+
+// The writer hits the error, and Start has to report it.
+func TestFailedWriteEndsTheGameWithAnError(t *testing.T) {
+	t.Parallel()
+	s, display := newSession(t, 24, "main"), newSession(t, 24, "main")
+	s.cmd.Stdout = display.slave
+	s.start()
+	s.read()
+	display.read()
+	display.waitFor("Score:", 1)
+	display.hangUp()
+	s.waitForExit()
+	if got := s.cmd.ProcessState.ExitCode(); got != 1 {
+		t.Errorf("exit code is %d, want 1", got)
+	}
+	s.waitFor("termtetris: could not draw the game: write", 1)
 	if got := s.settings(); got != s.before {
 		t.Errorf("terminal settings are %+v, want %+v", got, s.before)
 	}
@@ -303,6 +477,36 @@ func TestPasteThatQuitsDoesNotReachTheShell(t *testing.T) {
 		t.Errorf("%d bytes are left for the shell (%v)", n, err)
 	}
 	s.checkRestored()
+}
+
+// Shorter pastes fit into the terminal's buffers, so the game can be done before
+// it has seen all of them.
+func TestShortPasteThatQuitsDoesNotReachTheShell(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		size  int
+		pause time.Duration // in which the terminal takes no output
+	}{{4000, 0}, {4500, 0}, {6000, 0}, {8000, 0}, {6000, 250 * time.Millisecond}} {
+		t.Run(fmt.Sprintf("%d bytes, output paused for %v", tt.size, tt.pause), func(t *testing.T) {
+			t.Parallel()
+			s := newSession(t, 24, "main")
+			s.start()
+			if tt.pause == 0 {
+				s.read()
+				s.waitFor("Score:", 1)
+			} else {
+				s.waitUntil("raw mode", func() bool { return s.settings() != s.before })
+			}
+			s.send("q" + strings.Repeat("x", tt.size))
+			time.Sleep(tt.pause)
+			if tt.pause != 0 {
+				s.read()
+			}
+			s.waitForExit()
+			s.checkRestored()
+			s.checkNothingLeft()
+		})
+	}
 }
 
 func TestGameOverWaitsForQuit(t *testing.T) {
@@ -379,15 +583,24 @@ func TestGameOverWithoutKeyboardPrintsTheBoard(t *testing.T) {
 
 func TestPipedKeys(t *testing.T) {
 	t.Parallel()
-	s := newSession(t, 24, "main")
-	s.cmd.Stdin = strings.NewReader("a\x1aaq") // Ctrl-Z is only a key on a keyboard
-	s.start()
-	s.read()
-	s.waitForExit()
-	if !s.cmd.ProcessState.Success() {
-		t.Errorf("the game ended with %q", s.cmd.ProcessState)
+	for _, keys := range []string{"aaq", "aa", "AA", "a\x1aaq"} { // Ctrl-Z is only a key on a keyboard
+		t.Run(fmt.Sprintf("%q", keys), func(t *testing.T) {
+			t.Parallel()
+			s := newSession(t, 24, "main")
+			s.cmd.Stdin = strings.NewReader(keys)
+			s.start()
+			s.read()
+			s.waitForExit()
+			if !s.cmd.ProcessState.Success() {
+				t.Errorf("the game ended with %q", s.cmd.ProcessState)
+			}
+			s.checkRestored()
+			s.waitFor("Final score: 0\r\n", 1)
+			if after := s.shellScreen(); after != "\r\033[KFinal score: 0\r\n" {
+				t.Errorf("the shell's screen shows %q, want the final score", after)
+			}
+		})
 	}
-	s.checkRestored()
 }
 
 func TestRefusesToStartWithoutATerminalForOutput(t *testing.T) {
@@ -455,6 +668,7 @@ func runAsJob(t *testing.T) *session {
 }
 
 func TestSuspendAndResume(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name    string
 		suspend func(*session)
@@ -472,10 +686,23 @@ func TestSuspendAndResume(t *testing.T) {
 			s.waitFor("[back in the shell]", 1)
 			s.checkRestored()
 
-			frames := strings.Count(s.output(), "Score:")
+			before := s.output()
+			time.Sleep(time.Second) // two falls
+			if drawn := s.output()[len(before):]; drawn != "" {
+				t.Errorf("drew %q while the shell had the terminal", drawn)
+			}
 			s.send("\n")
 			s.waitFor(altScreenOn, 2)
-			s.waitFor("Score:", frames+1)
+			resumed := time.Now()
+			s.waitUntil("a frame", func() bool { return strings.Count(s.output(), syncEnd) > strings.Count(before, syncEnd) })
+			if took := time.Since(resumed); took > 200*time.Millisecond {
+				t.Errorf("the screen was redrawn %v after resuming", took)
+			}
+			rows := pieceRows(s.output())
+			last, next := rows[strings.Count(before, "Score:")-1], rows[strings.Count(before, "Score:")]
+			if next < last || next > last+1 {
+				t.Errorf("the piece was at row %d and is at row %d after resuming", last, next)
+			}
 			if got := s.settings(); got != raw {
 				t.Errorf("settings after resuming are %+v, want %+v", got, raw)
 			}
@@ -487,9 +714,20 @@ func TestSuspendAndResume(t *testing.T) {
 	}
 }
 
+// pieceRows returns the row of the first piece cell in each frame.
+func pieceRows(output string) (rows []int) {
+	for _, frame := range strings.Split(output, "Score:")[1:] {
+		frame, _, _ = strings.Cut(frame, syncEnd)
+		end := strings.IndexAny(frame, "🟥🟩🟨🟦🟪🟧🟫")
+		rows = append(rows, strings.Count(frame[:max(end, 0)], "\033[B"))
+	}
+	return rows
+}
+
 // The shell's kill command resumes a stopped job so that it can end. The game
 // is then in the background, where touching the terminal stops it again.
 func TestKillWhileStopped(t *testing.T) {
+	t.Parallel()
 	for name, stop := range map[string]unix.Signal{"SIGTSTP": unix.SIGTSTP, "SIGSTOP": unix.SIGSTOP} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
