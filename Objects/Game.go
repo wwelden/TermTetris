@@ -89,9 +89,14 @@ func (g *Game) symbolFor(cell byte) string {
 }
 
 func (g *Game) Render() {
+	g.renderFrame()
+	_, _ = os.Stdout.Write(g.DrawBuffer.Bytes())
+}
+
+func (g *Game) renderFrame() {
 	g.DrawBuffer.Reset()
-	g.DrawBuffer.WriteString("\033[H\033[2J")
-	fmt.Fprintf(g.DrawBuffer, "TermTetris  —  Score: %d   (a/d move, s soft-drop, w rotate, q quit)\r\n", g.Score)
+	g.DrawBuffer.WriteString("\033[H")
+	fmt.Fprintf(g.DrawBuffer, "TermTetris  —  Score: %d   (a/d move, s soft-drop, w rotate, q quit)\033[K\r\n", g.Score)
 
 	overlay := make(map[Position]bool)
 	if g.ActivePiece != nil {
@@ -111,9 +116,8 @@ func (g *Game) Render() {
 				g.DrawBuffer.WriteString(g.symbolFor(cell))
 			}
 		}
-		g.DrawBuffer.WriteString("\r\n")
+		g.DrawBuffer.WriteString("\033[K\r\n")
 	}
-	os.Stdout.Write(g.DrawBuffer.Bytes())
 }
 
 func (g *Game) Start() {
@@ -134,7 +138,7 @@ func (g *Game) Start() {
 	}
 	defer g.restoreTerminal()
 	defer fmt.Print("\033[?25h")
-	fmt.Print("\033[?25l")
+	fmt.Print("\033[2J\033[H\033[?25l")
 
 	go g.readInput()
 

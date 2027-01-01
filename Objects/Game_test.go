@@ -2,6 +2,7 @@ package Objects
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 )
 
@@ -155,5 +156,21 @@ func TestPositionMoves(t *testing.T) {
 	p.MoveUp()
 	if p.Y != 5 {
 		t.Errorf("MoveUp: Y = %d, want 5", p.Y)
+	}
+}
+
+func TestRenderFrameRedrawsWithoutClearingTheScreen(t *testing.T) {
+	g := newTestGame(8, 6)
+	g.renderFrame()
+
+	frame := g.DrawBuffer.String()
+	if !strings.HasPrefix(frame, "\033[H") {
+		t.Fatalf("frame should return the cursor to the home position, got %q", frame[:min(len(frame), 16)])
+	}
+	if strings.Contains(frame, "\033[2J") {
+		t.Fatal("frame should not clear the whole screen")
+	}
+	if got, want := strings.Count(frame, "\033[K\r\n"), g.GameBoard.Height+1; got != want {
+		t.Fatalf("frame clears %d line endings, want %d", got, want)
 	}
 }
