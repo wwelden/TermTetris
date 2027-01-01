@@ -159,6 +159,8 @@ func TestRotateKey(t *testing.T) {
 		{"tall I two from right wall", tallI, 8, nil, 7},
 		{"tall I one from right wall", tallI, 9, nil, 7},
 		{"tall I at right wall", tallI, 10, nil, 7},
+		{"left kick tried before right", Shape2, 5, []Position{{6, 5}}, 4},
+		{"flat I kicks two right", flatI, 5, []Position{{5, 5}, {6, 5}}, 7},
 		{"flat I kicks three right", flatI, 5, []Position{{5, 5}, {6, 5}, {7, 5}}, 8},
 		{"kick right off a block", Shape2, 5, []Position{{5, 4}}, 6},
 	} {
@@ -195,6 +197,7 @@ func TestBlockedRotationLeavesPieceAlone(t *testing.T) {
 		{"tall I in a shaft", Shape9.Rotate(), Position{5, 3}, []Position{{4, 3}, {6, 3}}},
 		{"flat I over a stack", Shape9, Position{5, 3}, []Position{{4, 4}, {5, 4}, {6, 4}, {7, 4}, {8, 4}}},
 		{"tall T beside blocks", Shape2.Rotate(), Position{9, 3}, []Position{{8, 3}, {9, 3}}},
+		{"tall T between blocks", Shape2.Rotate().Rotate().Rotate(), Position{5, 3}, []Position{{4, 3}, {6, 3}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newTestGame(12, 12)
